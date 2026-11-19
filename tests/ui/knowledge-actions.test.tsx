@@ -48,7 +48,7 @@ it('opens the selected NAS folder editor when publish targets are missing',async
   expect(screen.getByLabelText('문서 폴더 경로')).toHaveFocus();
 });
 
-it('shows and copies the registered project NAS path without creating a publish request',async()=>{
+it('copies the clicked project name, workspace and selected NAS path without creating a publish request',async()=>{
   const folder=String.raw`\\nas.example.test\업무\현장 문서`;
   const second=String.raw`\\nas.example.test\업무\검토 기록`;
   const execute=vi.fn(async()=>({defaultNasFolderSourceId:'preferred'}));
@@ -66,11 +66,12 @@ it('shows and copies the registered project NAS path without creating a publish 
   await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 문서 업데이트'}));
   const prompt=await screen.findByRole('textbox',{name:'Codex 요청문'});
   expect(prompt).toHaveAttribute('readonly');
-  expect(prompt).toHaveValue('NAS 경로에 문서 업데이트.\n문서경로: '+folder);
+  const request='NAS 경로에 문서 업데이트.\n프로젝트명: 샘플 프로젝트\n프로젝트 경로: C:/work/sample\n문서경로: ';
+  expect(prompt).toHaveValue(request+folder);
   expect(screen.getAllByRole('option',{name:/nas\.example/})).toHaveLength(2);
   await user.selectOptions(screen.getByLabelText('NAS 문서 폴더'),'first');
   await user.click(screen.getByRole('button',{name:'복사'}));
-  expect(await navigator.clipboard.readText()).toBe('NAS 경로에 문서 업데이트.\n문서경로: '+second);
+  expect(await navigator.clipboard.readText()).toBe(request+second);
   expect(await screen.findByText('요청문을 복사했습니다.')).toBeVisible();
   expect(execute.mock.calls).toEqual([['get_report_profile',{projectId:'p'}]]);
 });

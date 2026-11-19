@@ -10,14 +10,14 @@ import DailyReport from './DailyReport';
 import PublishReview from './PublishReview';
 
 export type Action = 'report'|'open'|'publish';
-export type ProjectAction = {action:Action;project:Pick<Project,'id'|'name'>;opener:HTMLElement};
+export type ProjectAction = {action:Action;project:Pick<Project,'id'|'name'|'root'>;opener:HTMLElement};
 const actions = [
   {action:'report',icon:ClipboardList,label:'일일보고'},
   {action:'open',icon:FolderOpen,label:'NAS 문서 열기'},
   {action:'publish',icon:FilePenLine,label:'문서 업데이트'},
 ] as const;
 export function ProjectActions({project,onAction}:{
-  project:Pick<Project,'id'|'name'>;onAction:(value:ProjectAction)=>void;
+  project:ProjectAction['project'];onAction:(value:ProjectAction)=>void;
 }){
   return <div className="project-actions" role="group" aria-label={project.name+' 문서 작업'}>
     {actions.map(({action,label,icon:Icon})=><button className="subtle-button" key={action} type="button"
@@ -50,7 +50,12 @@ export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSett
     return()=>{active=false;};
   },[api,action,project.id]);
   const folder=sources?.find(source=>source.sourceId===sourceId);
-  const prompt=folder?'NAS 경로에 문서 업데이트.\n문서경로: '+folder.root:'';
+  const prompt=folder?[
+    'NAS 경로에 문서 업데이트.',
+    '프로젝트명: '+project.name,
+    '프로젝트 경로: '+project.root,
+    '문서경로: '+folder.root,
+  ].join('\n'):'';
   async function copyPrompt(){
     try{
       await navigator.clipboard.writeText(prompt);
@@ -76,7 +81,7 @@ export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSett
       {sources&&sources.length>1&&<label className="field">NAS 문서 폴더<select value={sourceId} onChange={e=>{setSourceId(e.target.value);setClipboard(undefined);}}>
         {sources.map(source=><option key={source.sourceId} value={source.sourceId}>{source.root}</option>)}
       </select></label>}
-      <label className="field">Codex 요청문<textarea ref={promptField} value={prompt} readOnly rows={4}/></label>
+      <label className="field">Codex 요청문<textarea ref={promptField} value={prompt} readOnly rows={5}/></label>
       {clipboard?.prompt===prompt&&!clipboard.ok&&<p role="alert" className="alert error">자동 복사에 실패했습니다. 선택한 요청문을 Ctrl+C로 복사해 주세요.</p>}
       <div className="modal-actions">
         <button type="button" className="text-button" onClick={()=>setShowPublish(true)}>NAS 게시·복구 관리</button>
