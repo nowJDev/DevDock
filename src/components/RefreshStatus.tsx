@@ -1,0 +1,60 @@
+// 수동 새로고침의 진행 단계와 프로젝트별 결과를 표시한다.
+import {Check,Loader2,X} from 'lucide-react';
+import type {ProjectRefreshReview} from '../knowledge/contracts';
+import '../styles/refresh-status.css';
+
+export interface RefreshProjectResult {
+ projectId:string;
+ name:string;
+ updated:boolean;
+ review?:ProjectRefreshReview;
+ issues:string[];
+ delayed:boolean;
+}
+
+export interface RefreshResult {
+ projects:RefreshProjectResult[];
+ issues:string[];
+ preview?:boolean;
+}
+
+export function RefreshActions({result,disabled,onReview,onRetry}:{
+ result:RefreshProjectResult;disabled:boolean;onReview:(id:string)=>void;onRetry:(id:string)=>void;
+}){
+ return <>
+  {!!result.review?.documents.length&&<button type="button" className="subtle-button" onClick={()=>onReview(result.projectId)} aria-label={result.name+' 변경 검토'}>변경 검토</button>}
+  {!!result.issues.length&&<button type="button" className="subtle-button" disabled={disabled} onClick={()=>onRetry(result.projectId)} aria-label={result.name+' 다시 확인'}>다시 확인</button>}
+ </>;
+}
+
+export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,showActions}:{
+ phase:string;result?:RefreshResult;onDismiss:()=>void;onReview:(id:string)=>void;onRetry:(id:string)=>void;showActions:boolean;
+}){
+ const rows=result?.projects??[];
+ const updated=rows.filter(p=>p.updated).length;
+ const review=rows.filter(p=>p.review?.documents.length).length;
+ const failed=rows.filter(p=>p.issues.length&&!p.delayed).length;
+ const delayed=rows.filter(p=>p.delayed).length;
+ const counts=[updated&&'수치 갱신 '+updated+'개',review&&'검토 필요 '+review+'개',failed&&'읽기 실패 '+failed+'개',delayed&&'확인 지연 '+delayed+'개'].filter(Boolean);
+ const complete=result?.issues.length?'일부 확인 필요':'확인 완료';
+ return <section className="refresh-status" aria-label={phase?'새로고침 진행 상태':'새로고침 결과'}>
+  <div className="refresh-status-heading">
+   {phase?<Loader2 className="spin" size={17} aria-hidden="true"/>:<Check size={17} aria-hidden="true"/>}
+   <p role="status">{phase||complete+' · '+(counts.join(' · ')||(rows.length?'변경 없음':result?.issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
+   {!phase&&<button type="button" className="icon-button" aria-label="새로고침 결과 닫기" onClick={onDismiss}><X size={16}/></button>}
+  </div>
+  {!phase&&result?.preview&&<p className="small">읽기 전용 미리보기 · 저장된 문서 자료를 표시합니다.</p>}
+  {!phase&&result?.issues.map(issue=><p key={issue} className="warning-text">{issue}</p>)}
+  {!phase&&rows.length>0&&<ul className="refresh-results">{rows.map(row=><li key={row.projectId}>
+   <strong>{row.name}</strong>
+   <div className="refresh-result-labels">
+    {row.updated&&<span className="good-text">수치 갱신</span>}
+    {!!row.review?.documents.length&&<span>검토 필요 {row.review.documents.length}건</span>}
+    {!!row.issues.length&&<span className="warning-text">{row.delayed?'확인 지연':'읽기 실패'}</span>}
+    {!row.updated&&!row.review?.documents.length&&!row.issues.length&&<span>변경 없음</span>}
+    {row.issues.length>0&&<span className="warning-text">{row.issues.join(' · ')}</span>}
+   </div>
+   {showActions&&<div className="refresh-row-actions"><RefreshActions result={row} disabled={false} onReview={onReview} onRetry={onRetry}/></div>}
+  </li>)}</ul>}
+ </section>;
+}

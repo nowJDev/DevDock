@@ -3,7 +3,7 @@ use super::{err, models::SourceSpan, now, parser, scanner::sha256, KnowledgeServ
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -263,6 +263,35 @@ impl KnowledgeService {
         }
         Ok(())
     }
+    pub(crate) fn validate_current_progress_inputs(
+        &self,
+        c: &Connection,
+        job: &Value,
+    ) -> Result<()> {
+        for version in job["inputVersionIds"].as_array().ok_or("missing inputs")? {
+            let usable: bool = c.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM document_versions v
+                    JOIN documents d USING(document_id)
+                    JOIN document_project_links l USING(document_id)
+                    JOIN document_sources source USING(source_id)
+                    LEFT JOIN document_scan_state scan USING(source_id)
+                    WHERE v.version_id=?1 AND l.project_id=?2 AND l.review_state='accepted'
+                      AND (l.method!='crossChecked' OR json_extract(v.payload,'$.crossCheckedProject')=l.project_id)
+                      AND v.sha256=json_extract(d.payload,'$.sha256')
+                      AND json_extract(source.payload,'$.enabled')=1 AND json_extract(source.payload,'$.archived') IS NOT 1
+                      AND json_extract(scan.payload,'$.state')='online'
+                      AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
+                )",
+                params![version.as_str(), job["projectId"].as_str()],
+                |row| row.get(0),
+            ).map_err(err)?;
+            if !usable {
+                return Err("analysis_source_version_conflict".into());
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn validate_spans(&self, job: &Value, spans: &[SourceSpan]) -> Result<()> {
         if spans.is_empty() || spans.len() > 64 {
             return Err("source spans required".into());
@@ -369,8 +398,21 @@ impl KnowledgeService {
             }
             let mut v = serde_json::to_value(input).map_err(err)?;
             v.as_object_mut().unwrap().retain(|_, v| !v.is_null());
-            let fingerprint =
-                sha256(format!("{}:{}:{}", job["projectId"], job["basisId"], v).as_bytes());
+            let fingerprint = if v["kind"] == "currentTaskUpdate" {
+                sha256(
+                    format!(
+                        "{}:{}:{}:{}:{}",
+                        job["projectId"],
+                        job["basisId"],
+                        job["basisVersion"],
+                        job["expectedProjectRevision"],
+                        v
+                    )
+                    .as_bytes(),
+                )
+            } else {
+                sha256(format!("{}:{}:{}", job["projectId"], job["basisId"], v).as_bytes())
+            };
             v["candidateId"] = json!(Uuid::new_v4().to_string());
             v["fingerprint"] = json!(fingerprint);
             v["reviewState"] = json!("pending");
@@ -435,7 +477,7 @@ impl KnowledgeService {
             .into_iter()
             .collect::<Vec<_>>();
         Ok(
-            json!({"jobId":id,"projectId":job["projectId"],"basisId":job["basisId"],"expectedProjectRevision":job["expectedProjectRevision"],"inputVersionIds":job["inputVersionIds"],"candidates":cs,"conflicts":conflicts}),
+            json!({"jobId":id,"projectId":job["projectId"],"basisId":job["basisId"],"basisVersion":job["basisVersion"],"expectedProjectRevision":job["expectedProjectRevision"],"inputVersionIds":job["inputVersionIds"],"candidates":cs,"conflicts":conflicts}),
         )
     }
     pub fn parse_analysis_job(&self, id: &str) -> Result<Value> {
@@ -458,8 +500,10 @@ impl KnowledgeService {
                     v.as_object_mut().unwrap().remove("fingerprint");
                     v.as_object_mut().unwrap().remove("reviewState");
                 }
-                cs.extend(parsed)
+                cs.extend(parsed);
             }
+            let current = structured_current_candidates(&self.db()?, &claim, &cs)?;
+            cs.extend(current);
             self.submit_analysis_result(
                 id,
                 claim["leaseToken"].as_str().unwrap(),
@@ -474,4 +518,58 @@ impl KnowledgeService {
         }
         result
     }
+}
+
+fn structured_current_candidates(
+    c: &Connection,
+    job: &Value,
+    parsed: &[Value],
+) -> Result<Vec<Value>> {
+    let Some(id) = job["basisId"].as_str() else {
+        return Ok(vec![]);
+    };
+    let project = job["projectId"].as_str().ok_or("missing project")?;
+    let basis = super::progress::load_basis(c, project, id)?;
+    if basis["version"] != job["basisVersion"] {
+        return Ok(vec![]);
+    }
+    let mut by_id = BTreeMap::<&str, Vec<&Value>>::new();
+    for candidate in parsed
+        .iter()
+        .filter(|candidate| candidate["kind"] == "basisDefinition")
+    {
+        for task in candidate["proposedChanges"]["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = task["taskId"].as_str() {
+                by_id.entry(id).or_default().push(task);
+            }
+        }
+    }
+    let mut current = Vec::new();
+    for task in basis["tasks"]
+        .as_array()
+        .ok_or("missing structured basis tasks")?
+    {
+        let id = task["taskId"].as_str().ok_or("missing task id")?;
+        let Some(sources) = by_id.get(id) else {
+            continue;
+        };
+        let proposed = &sources[0]["state"];
+        if proposed == &task["state"]
+            || sources.len() > 64
+            || sources.iter().any(|source| &source["state"] != proposed)
+        {
+            continue;
+        }
+        let spans: Vec<_> = sources.iter().map(|source| &source["sourceSpan"]).collect();
+        current.push(json!({
+            "kind":"currentTaskUpdate",
+            "sourceSpans":spans,
+            "proposedChanges":{"taskId":id,"state":proposed,"expectedTaskRevision":task["revision"]},
+        }));
+    }
+    Ok(current)
 }

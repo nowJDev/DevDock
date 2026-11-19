@@ -1,6 +1,13 @@
 // 날짜별 진행 기록을 표와 차트에서 쓸 수 있도록 정리합니다.
 import type {DailyProgressPoint} from '../../contracts';
 
+export function progressOriginName(point:Pick<DailyProgressPoint,'origin'|'approvedCurrent'>):string {
+  if (point.approvedCurrent) return '승인 반영';
+  if (point.origin === 'observed') return '실제 수집';
+  if (point.origin === 'correction') return '명시적 보정';
+  return '문서 복원';
+}
+
 export interface DailyProgressRow {
   date: string;
   point: DailyProgressPoint | null;

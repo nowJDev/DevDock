@@ -4,6 +4,7 @@ import {knowledgeReadCommands} from './contracts';
 import type {AnalysisJob, DocumentConfigView, DocumentSource, DocumentVersion, ImportPreview, Json, ProjectHistory, ProjectProgressView} from './contracts';
 export interface SourceState { sourceId: string; state: string; checkedAt?: string; lastSuccessAt?: string; nextRetryAt?: string; errors?: string[]; publication?:{runId?:string;receiptState:string;fullAudit:false} }
 export interface KnowledgeApi {
+  readonlyPreview?: boolean;
   execute<T = Json>(command: string, args?: Record<string, unknown>): Promise<T>;
   config(): Promise<DocumentConfigView>;
   saveConfig(config: DocumentConfigView): Promise<DocumentConfigView>;
@@ -21,6 +22,7 @@ export interface KnowledgeApi {
   preview(jobId: string): Promise<ImportPreview>;
 }
 export const knowledgeApi: KnowledgeApi = {
+  get readonlyPreview() { return typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window); },
   execute: async <T,>(command: string, args: Record<string, unknown> = {}): Promise<T> => {
     const native = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
     if (!native && !knowledgeReadCommands.has(command)) throw new Error('읽기 전용 미리보기입니다. 변경은 DevDock 앱에서 진행해 주세요.');

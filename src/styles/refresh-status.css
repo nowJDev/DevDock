@@ -1,0 +1,29 @@
+/* 새로고침 상태와 프로젝트별 결과를 상단에서 읽기 쉽게 배치한다. */
+.refresh-status {
+ display:grid;
+ gap:6px;
+ margin-block:0 14px;
+ padding:8px 12px;
+ border:1px solid var(--border);
+ border-radius:8px;
+ overflow-wrap:anywhere;
+}
+.refresh-status p { margin:0; }
+.refresh-status-heading,.refresh-result-labels,.refresh-row-actions {
+ display:flex;
+ flex-wrap:wrap;
+ align-items:center;
+ gap:8px;
+}
+.refresh-status-heading > svg { flex:none; }
+.refresh-status-heading > p { flex:1; }
+.refresh-results { margin:0; padding:0; list-style:none; }
+.refresh-results > li {
+ display:flex;
+ flex-wrap:wrap;
+ align-items:center;
+ gap:8px 14px;
+ padding:7px 0;
+ border-top:1px solid var(--border);
+}
+.refresh-result-labels { flex:1 1 220px; }

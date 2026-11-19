@@ -5,6 +5,7 @@ use super::{
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 pub fn date(value: &str) -> Result<String> {
     let parsed = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(err)?;
     if parsed.to_string() != value {
@@ -105,12 +106,43 @@ fn task_state(state: &str) -> Result<&'static str> {
     match state {
         "done" | "completed" | "reportedComplete" => Ok("reportedComplete"),
         "waiting" | "blocked" => Ok("blocked"),
-        "planned" | "pending" => Ok("pending"),
-        "inProgress" => Ok("inProgress"),
+        "planned" | "pending" | "todo" => Ok("pending"),
+        "inProgress" | "doing" => Ok("inProgress"),
         "cancelled" => Ok("cancelled"),
         _ => Err(format!("unsupported task state: {state}")),
     }
 }
+fn feature_code_state(label: &str) -> Option<&'static str> {
+    match label {
+        "반영" => Some("reportedComplete"),
+        "부분" => Some("inProgress"),
+        "미반영" => Some("pending"),
+        "제거·대체" => Some("cancelled"),
+        _ => None,
+    }
+}
+
+fn is_feature_id(id: &str) -> bool {
+    let prefix = id.bytes().take_while(u8::is_ascii_uppercase).count();
+    prefix > 0 && prefix < id.len() && id[prefix..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn feature_cells(line: &str) -> Option<Vec<&str>> {
+    let body = line.strip_prefix('|')?;
+    Some(
+        body.strip_suffix('|')
+            .unwrap_or(body)
+            .split('|')
+            .map(str::trim)
+            .collect(),
+    )
+}
+
+fn table_divider(cell: &str) -> bool {
+    let dashes = cell.trim_matches(':');
+    !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+}
+
 pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Result<Vec<Value>> {
     let text = text.trim_start_matches('\u{feff}');
     if path.to_lowercase().ends_with(".json") {
@@ -149,6 +181,8 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
     let mut fenced = false;
     let mut result = vec![];
     let mut tasks = vec![];
+    let mut features = vec![];
+    let mut feature_table = None;
     let mut parents: Vec<(usize, String)> = Vec::new();
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -158,6 +192,38 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
         }
         if fenced {
             continue;
+        }
+        if let Some(cells) = feature_cells(line) {
+            if cells.starts_with(&["ID", "기능", "코드", "수락", "주차"]) {
+                feature_table = Some((cells.len(), true));
+                continue;
+            }
+            if let Some((columns, awaiting_divider)) = feature_table {
+                if cells.len() != columns {
+                    feature_table = None;
+                    continue;
+                }
+                if awaiting_divider {
+                    feature_table = cells
+                        .iter()
+                        .all(|cell| table_divider(cell))
+                        .then_some((columns, false));
+                    continue;
+                }
+                let id = cells[0].trim_matches('`');
+                let title = cells[1];
+                if let Some(state) =
+                    feature_code_state(cells[2]).filter(|_| is_feature_id(id) && !title.is_empty())
+                {
+                    features.push(json!({
+                        "taskId":id,"title":title,"revision":1,"state":state,
+                        "sourceSpan":span(version,hash,json!({"lines":{"start":i+1,"end":i+1}})),
+                    }));
+                }
+                continue;
+            }
+        } else {
+            feature_table = None;
         }
         if line.starts_with('#') {
             parents.clear();
@@ -199,8 +265,8 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
             }
             let state = match mark {
                 "x" | "X" => "reportedComplete",
-                " " => "pending",
-                ">" => "inProgress",
+                " " | "?" => "pending",
+                ">" | "-" => "inProgress",
                 "!" => "blocked",
                 _ => continue,
             };
@@ -232,10 +298,45 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
             ));
         }
     }
-    if !tasks.is_empty() {
+    let (acceptance, development): (Vec<_>, Vec<_>) = tasks.into_iter().partition(|task| {
+        task["taskId"]
+            .as_str()
+            .is_some_and(|id| id.to_ascii_uppercase().starts_with("UAT-"))
+    });
+    let groups = [
+        ("development", "개발", development),
+        ("acceptance", "실기 수락", acceptance),
+        ("feature", "기능", features),
+    ];
+    let mixed = groups
+        .iter()
+        .filter(|(_, _, tasks)| !tasks.is_empty())
+        .count()
+        > 1;
+    for (kind, label, mut tasks) in groups {
+        if tasks.is_empty() {
+            continue;
+        }
+        let ids: HashSet<_> = tasks
+            .iter()
+            .filter_map(|task| task["taskId"].as_str().map(str::to_owned))
+            .collect();
+        for task in &mut tasks {
+            if task["parentId"]
+                .as_str()
+                .is_some_and(|id| !ids.contains(id))
+            {
+                task["parentId"] = Value::Null;
+            }
+        }
+        let name = if mixed {
+            format!("{path} ({label})")
+        } else {
+            path.to_owned()
+        };
         result.push(candidate(
             "basisDefinition",
-            json!({"name":path,"kind":if tasks.iter().all(|t|t["taskId"].as_str().is_some_and(|s|s.to_ascii_uppercase().starts_with("UAT-"))){"acceptance"}else{"development"},"tasks":tasks}),
+            json!({"name":name,"kind":kind,"tasks":tasks}),
             vec![span(
                 version,
                 hash,

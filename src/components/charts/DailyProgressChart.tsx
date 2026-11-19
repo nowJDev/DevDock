@@ -2,7 +2,7 @@
 import {useEffect, useId, useMemo, useRef, useState, type CSSProperties} from 'react';
 import type {EChartsType} from 'echarts/core';
 import type {DailyProgressPoint} from '../../contracts';
-import {dailyProgressRows, type DailyProgressRow} from './dailyProgress';
+import {dailyProgressRows, progressOriginName, type DailyProgressRow} from './dailyProgress';
 import {progressMetrics as metrics} from './progressMetrics';
 import './dailyProgress.css';
 
@@ -88,8 +88,7 @@ function tooltipText(params: unknown, rows: DailyProgressRow[], provenance: bool
   if (!row.point) return row.date + '\n미수집';
   const title = [row.date];
   if (provenance) {
-    const origin = row.point.origin === 'observed' ? '실제 수집' : row.point.origin === 'correction' ? '명시적 보정' : '문서 복원';
-    title.push(origin + ' · 기준 v' + (row.point.basisVersion ?? 0));
+    title.push(progressOriginName(row.point) + ' · 기준 v' + (row.point.basisVersion ?? 0));
   }
   return [...title, ...metrics.map(metric => metric.label + ' ' + metricValue(row.point, metric.key))].join('\n');
 }
@@ -144,7 +143,7 @@ export default function DailyProgressChart({points, days, today, projectName,pro
           const value = point?.[metric.key];
           if (!point || value == null) return null;
           if (!provenance) return value;
-          return {value, symbol: point.origin==='reconstructed'?'diamond':point.origin==='correction'?'triangle':'circle', symbolSize: metric.symbolSize};
+          return {value, symbol: point.approvedCurrent?'rect':point.origin==='reconstructed'?'diamond':point.origin==='correction'?'triangle':'circle', symbolSize: metric.symbolSize};
         }),
       })),
       tooltip: {formatter: (params: unknown) => tooltipText(params, rows, provenance)},
@@ -260,7 +259,7 @@ export default function DailyProgressChart({points, days, today, projectName,pro
         </div>)}
       </dl>
     </section>}
-    {provenance&&<p className="daily-chart-note">원형은 실제 수집, 마름모는 문서 복원, 삼각형은 명시적 보정입니다. 날짜를 선택해 업무와 근거를 확인할 수 있습니다.</p>}
+    {provenance&&<p className="daily-chart-note">원형은 실제 수집, 사각형은 승인 반영, 마름모는 문서 복원, 삼각형은 명시적 보정입니다. 날짜를 선택해 업무와 근거를 확인할 수 있습니다.</p>}
     {rows && <details>
       <summary>일별 데이터 표</summary>
       <div className="daily-chart-table">
@@ -287,7 +286,7 @@ export default function DailyProgressChart({points, days, today, projectName,pro
                   <td><time dateTime={point.at}>{collectionTime.format(new Date(point.at))}</time></td>
                   <td>{point.trackingBasis?.trim() ? point.trackingBasis : '미기록'}</td>
                   <td><SourceTime value={point.sourceCapturedAt}/></td>
-                  {provenance&&<><td>{point.origin==='observed'?'실제 수집':point.origin==='correction'?'명시적 보정':'문서 복원'}</td><td>{point.basisVersion===0?'기준 미기록':'v'+point.basisVersion}</td></>}
+                  {provenance&&<><td>{progressOriginName(point)}</td><td>{point.basisVersion===0?'기준 미기록':'v'+point.basisVersion}</td></>}
                 </> : <td colSpan={metrics.length + 3+(provenance?2:0)}>미수집</td>}
               </tr>
             ))}

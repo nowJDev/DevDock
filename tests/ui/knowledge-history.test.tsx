@@ -46,3 +46,16 @@ describe('근거가 있는 과거 진행 차트',()=>{
  it('slow_query_preserves_canvas_and_only_manual_refresh_reads_again',async()=>{chart.init.mockReturnValue(chart);let finish!:(value:ProjectHistory)=>void;const f=knowledgeFixture({history:vi.fn().mockResolvedValueOnce({...history([point('2026-01-01','observed',0)]),basisId:'legacy'}).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}))}),user=userEvent.setup();render(<HistoryFixture api={f.api} today="2026-01-03"/>);const canvas=await screen.findByRole('img',{name:'프로젝트 일별 진행현황 차트'});await waitFor(()=>expect(chart.setOption).toHaveBeenCalled());await user.click(screen.getByRole('button',{name:'기준별 차트 새로고침'}));expect(screen.getByRole('img',{name:'프로젝트 일별 진행현황 차트'})).toBe(canvas);await act(async()=>{finish({...history([point('2026-01-02','observed',0)]),basisId:'legacy'});});expect(f.api.history).toHaveBeenCalledTimes(2);expect(chart.init).toHaveBeenCalledTimes(1);});
  it('custom_range_preserves_missing_days_and_does_not_mix_legacy_basis',async()=>{chart.init.mockReturnValue(chart);const f=knowledgeFixture(),user=userEvent.setup();render(<HistoryFixture api={f.api} today="2026-04-30"/>);await user.selectOptions(await screen.findByLabelText('기준별 차트 기간'),'custom');await user.clear(screen.getByLabelText('과거 조회 시작일'));await user.type(screen.getByLabelText('과거 조회 시작일'),'2026-01-01');await user.click(screen.getByRole('button',{name:'기간 조회'}));await waitFor(()=>expect(f.api.history).toHaveBeenLastCalledWith('p','legacy','2026-01-01','2026-04-30'));await user.click(screen.getByText('일별 데이터 표'));expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(121);expect(within(screen.getByRole('table')).getAllByText('미수집')).toHaveLength(120);});
 });
+
+// 승인 반영이 자동 수집이나 문서 복원과 혼동되지 않는지 확인합니다.
+it('labels the approved current state in both the table and the evidence dialog',async()=>{
+ chart.init.mockReturnValue(chart);
+ const approval={...point('2026-01-02','reconstructed',0),approvedCurrent:true};
+ const f=knowledgeFixture({history:vi.fn(async()=>({...history([approval]),basisId:'legacy'}))});
+ const user=userEvent.setup();
+ render(<HistoryFixture api={f.api} today="2026-01-03"/>);
+ await user.click(await screen.findByText('일별 데이터 표'));
+ expect(within(screen.getByRole('table')).getByText('승인 반영')).toBeVisible();
+ await user.click(screen.getByRole('button',{name:'2026-01-02 근거 보기'}));
+ expect(await screen.findByRole('dialog')).toHaveTextContent('승인 반영');
+});

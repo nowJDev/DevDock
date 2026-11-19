@@ -26,6 +26,8 @@ pub struct BasisTask {
     pub source_span: Option<SourceSpan>,
     #[serde(default)]
     pub verification_evidence: Vec<VerificationEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) legacy_verification_evidence: Vec<Value>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -57,6 +59,23 @@ pub(crate) fn valid_state(s: &str) -> bool {
 }
 pub(crate) fn bump(c: &Connection, project: &str, expected: i64) -> Result<()> {
     if c.execute("UPDATE project_progress_control SET revision=revision+1 WHERE project_id=?1 AND revision=?2",params![project,expected]).map_err(err)?!=1{return Err("project_progress_revision_conflict".into())}
+    Ok(())
+}
+pub(super) fn set_managed_basis(
+    c: &Connection,
+    project: &str,
+    basis: &str,
+    expected: i64,
+) -> Result<()> {
+    let mut control = jobs::control(c, project)?;
+    bump(c, project, expected)?;
+    control["defaultBasisId"] = json!(basis);
+    control["autoSync"] = json!(false);
+    c.execute(
+        "UPDATE project_progress_control SET mode='managed',payload=?1 WHERE project_id=?2",
+        params![control.to_string(), project],
+    )
+    .map_err(err)?;
     Ok(())
 }
 pub(crate) fn event(
@@ -113,6 +132,20 @@ pub(crate) fn load_basis_version(
     basis["tasks"] = json!(tasks);
     Ok(basis)
 }
+fn verified(task: &Value) -> bool {
+    task["state"] == "reportedComplete"
+        && (task["verificationEvidence"].as_array().is_some_and(|evidence| {
+            evidence.iter().any(|proof| {
+                proof["success"] == true
+                    && proof["fixture"] != true
+                    && proof["subjectRevision"] == task["revision"]
+            })
+        }) || (task["revision"] == 1
+            && task["legacyVerificationEvidence"]
+                .as_array()
+                .is_some_and(|evidence| !evidence.is_empty())))
+}
+
 pub fn counts(basis: &Value) -> Value {
     let tasks = basis["tasks"].as_array().cloned().unwrap_or_default();
     let active: Vec<_> = tasks.iter().filter(|t| t["state"] != "cancelled").collect();
@@ -120,16 +153,6 @@ pub fn counts(basis: &Value) -> Value {
         .iter()
         .filter(|t| !tasks.iter().any(|child| child["parentId"] == t["taskId"]))
         .collect();
-    let verified = |t: &Value| {
-        t["state"] == "reportedComplete"
-            && t["verificationEvidence"].as_array().is_some_and(|es| {
-                es.iter().any(|e| {
-                    e["success"] == true
-                        && e["fixture"] != true
-                        && e["subjectRevision"] == t["revision"]
-                })
-            })
-    };
     json!({"total":leaves.len(),"verified":leaves.iter().filter(|t|verified(t)).count(),"reportedComplete":leaves.iter().filter(|t|t["state"]=="reportedComplete"&&!verified(t)).count(),"inProgress":leaves.iter().filter(|t|t["state"]=="inProgress").count(),"blocked":leaves.iter().filter(|t|t["state"]=="blocked").count()})
 }
 impl KnowledgeService {
@@ -161,8 +184,24 @@ impl KnowledgeService {
     pub(crate) fn insert_basis(
         &self,
         c: &Connection,
+        basis: ProgressBasis,
+        batch: Option<&str>,
+    ) -> Result<()> {
+        self.insert_basis_inner(c, basis, batch, false)
+    }
+    pub(super) fn insert_refresh_cutover_basis(
+        &self,
+        c: &Connection,
+        basis: ProgressBasis,
+    ) -> Result<()> {
+        self.insert_basis_inner(c, basis, None, true)
+    }
+    fn insert_basis_inner(
+        &self,
+        c: &Connection,
         mut basis: ProgressBasis,
         batch: Option<&str>,
+        preserve_legacy_evidence: bool,
     ) -> Result<()> {
         if basis.version < 1
             || basis.basis_id.trim().is_empty()
@@ -236,6 +275,9 @@ impl KnowledgeService {
             }
         }
         for task in &mut basis.tasks {
+            if !preserve_legacy_evidence && !task.legacy_verification_evidence.is_empty() {
+                return Err("legacy verification evidence is migration-only".into());
+            }
             let old:Option<String>=c.query_row("SELECT payload FROM basis_tasks WHERE basis_id=?1 AND task_id=?2 ORDER BY version DESC LIMIT 1",params![basis.basis_id,task.task_id],|r|r.get(0)).optional().map_err(err)?;
             if let Some(old) = old {
                 let old: Value = serde_json::from_str(&old).map_err(err)?;
@@ -245,6 +287,10 @@ impl KnowledgeService {
                 } else if task.revision < rev {
                     return Err("task revision cannot decrease".into());
                 }
+                task.legacy_verification_evidence = old["legacyVerificationEvidence"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
             }
             self.validate_task_evidence(c, &basis.project_id, task)?;
         }
@@ -437,14 +483,7 @@ impl KnowledgeService {
         let mut basis = basis;
         if let Some(tasks) = basis.get_mut("tasks").and_then(Value::as_array_mut) {
             for t in tasks {
-                t["verified"] = json!(
-                    t["state"] == "reportedComplete"
-                        && t["verificationEvidence"]
-                            .as_array()
-                            .is_some_and(|es| es.iter().any(|e| e["success"] == true
-                                && e["fixture"] != true
-                                && e["subjectRevision"] == t["revision"]))
-                );
+                t["verified"] = json!(verified(t));
             }
         }
         Ok(
@@ -555,15 +594,7 @@ impl KnowledgeService {
             .map_err(err)?;
         self.require_project(project)?;
         load_basis(&tx, project, basis)?;
-        let mut ctl = jobs::control(&tx, project)?;
-        bump(&tx, project, expected)?;
-        ctl["defaultBasisId"] = json!(basis);
-        ctl["autoSync"] = json!(false);
-        tx.execute(
-            "UPDATE project_progress_control SET mode='managed',payload=?1 WHERE project_id=?2",
-            params![ctl.to_string(), project],
-        )
-        .map_err(err)?;
+        set_managed_basis(&tx, project, basis, expected)?;
         tx.commit().map_err(err)?;
         self.get_project_progress(project, None)
     }

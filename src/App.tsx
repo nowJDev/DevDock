@@ -1,5 +1,5 @@
 // 데몬·프로젝트·차트·근태를 구분한 모던 다크 대시보드를 제공합니다.
-import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref} from 'react';
+import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref,type ReactNode} from 'react';
 import {ArrowUpRight,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
 import type {Api,AttendanceRun,Daemon,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History} from './contracts';
 import {api as defaultApi} from './api';
@@ -14,7 +14,8 @@ import './styles/project-actions.css';
 import Modal from './components/Dialog';
 import ProjectOrderDialog from './components/ProjectOrderDialog';
 import {knowledgeApi as defaultKnowledge,type KnowledgeApi} from './knowledge/api';
-import type {ProjectProgressView} from './knowledge/contracts';
+import type {ProjectProgressView,ProjectRefreshReview,RefreshSourceResult} from './knowledge/contracts';
+import RefreshStatus,{RefreshActions,type RefreshResult} from './components/RefreshStatus';
 type Page='overview'|'projects'|'monitors'|'settings';
 const pages:{id:Page;label:string;icon:typeof LayoutDashboard}[]=[{id:'overview',label:'개요',icon:LayoutDashboard},{id:'projects',label:'프로젝트',icon:FolderKanban},{id:'monitors',label:'모니터링',icon:MonitorDot},{id:'settings',label:'설정',icon:Settings2}];
 const transport:Record<string,string>={healthy:'응답 정상',slow:'응답 지연',disconnected:'연결 실패',unknown:'확인 불가'};
@@ -31,6 +32,9 @@ function capturedAt(value:string){
  return Number.isNaN(+d)?value:d.toLocaleString('ko-KR',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 }
 const errorMessage=(error:unknown)=>String(error).replace(/^Error: /,'');
+const progressCounts=(p:ProjectProgress)=>[p.total,p.verified,p.reportedComplete,p.inProgress,p.blocked].join(':');
+const scanStates:Record<string,string>={timeout:'시간 초과',delayed:'확인 지연',denied:'권한 없음',offline:'연결할 수 없음',partial:'일부 파일을 읽지 못했습니다.',invalidRoot:'폴더를 찾지 못했습니다.'};
+const sourceIssue=(source:RefreshSourceResult)=>[source.name,source.reason||scanStates[source.state]||'문서 폴더를 읽지 못했습니다.'].filter(Boolean).join(' · ');
 
 type HistoryRequest={projectId:string;hours:number;refreshVersion:number;attempt:number;through?:string};
 type LoadedHistory=HistoryRequest&{state:'ready';history:History};
@@ -100,7 +104,7 @@ function ProjectSource({project,summary=false,current=false}:{project:ProjectPro
    :<span className="warning-text">{project.sourceErrors?.map((error,i)=><span key={i}>소스 오류: {error}</span>)}</span>)}
  </span>;
 }
-function ProgressRows({projects,onSelect,onAction,selection}:{projects:ProjectProgress[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>}}){
+function ProgressRows({projects,onSelect,onAction,selection,refreshActions}:{projects:ProjectProgress[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>};refreshActions?:(id:string)=>ReactNode}){
  if(!projects.length)return <div className="empty-project"><FolderKanban size={30}/><h3>첫 프로젝트를 연결하세요.</h3><p>체크리스트와 검증 근거를 연결하면 진행상황을 확인할 수 있습니다.</p></div>;
  return <div className="project-rows">{projects.map(p=>{
   const expanded=selection?.id===p.id;
@@ -117,7 +121,7 @@ function ProgressRows({projects,onSelect,onAction,selection}:{projects:ProjectPr
     </span>
   </span>
   <span className="project-row-end">{p.blocked>0&&<span className="warning-count">막힘 {p.blocked}</span>}<ChevronRight size={17}/></span>
- </button><ProjectActions project={p} onAction={onAction}/></article>;
+ </button>{refreshActions?.(p.id)}<ProjectActions project={p} onAction={onAction}/></article>;
  })}</div>;
 }
 
@@ -211,6 +215,12 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const [projectAction,setProjectAction]=useState<ProjectAction|null>(null);
  const [orderEditor,setOrderEditor]=useState<{registry:Registry;opener:HTMLElement}>();
  const [chartRefresh,setChartRefresh]=useState(0);
+ const [refreshPhase,setRefreshPhase]=useState('');
+ const [refreshResult,setRefreshResult]=useState<RefreshResult>();
+ const [refreshReview,setRefreshReview]=useState<(ProjectRefreshReview&{requestId:number})>();
+ const refreshSequence=useRef(0);
+ const manualRefresh=useRef(false);
+ const goodProjects=useRef(new Map<string,ProjectProgress>());
  const [days,setDays]=useState<7|30>(7);
  const [dailyProjectId,setDailyProjectId]=useState<string>();
  const [snapshotVersion,setSnapshotVersion]=useState(0);
@@ -220,8 +230,8 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const projectSearch=useRef<HTMLInputElement>(null);
  const mutationTrigger=useRef<HTMLElement>(null);
  const loadGeneration=useRef(0);
- const dashboardLoad=useRef<{result:Promise<void>;next?:Promise<void>}|null>(null);
- const load=useCallback(function load(refreshAfterPending=false):Promise<void>{
+ const dashboardLoad=useRef<{result:Promise<Snapshot|undefined>;next?:Promise<Snapshot|undefined>}|null>(null);
+ const load=useCallback(function load(refreshAfterPending=false):Promise<Snapshot|undefined>{
   const generation=loadGeneration.current;
   const pending=dashboardLoad.current;
   if(pending){
@@ -236,21 +246,35 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    try{
     const [nextSnapshot,nextRegistry]=await Promise.all([api.snapshot(),api.registry()]);
     if(generation!==loadGeneration.current)return;
-    const active=nextSnapshot.projects.filter(p=>!p.archived);
-    setSnapshot(nextSnapshot);
+    const displayedProjects=nextSnapshot.projects.map(project=>{
+     if(project.archived){goodProjects.current.delete(project.id);return project;}
+     if(!project.sourceErrors?.length){
+      goodProjects.current.set(project.id,project);
+      return project;
+     }
+     const good=goodProjects.current.get(project.id);
+     const sameBasis=good?.trackingBasis===project.trackingBasis&&good?.progressBasisId===project.progressBasisId;
+     return good&&sameBasis?{...project,total:good.total,verified:good.verified,reportedComplete:good.reportedComplete,
+      inProgress:good.inProgress,blocked:good.blocked,tasks:good.tasks,currentTask:good.currentTask,
+      sourceCapturedAt:good.sourceCapturedAt}:project;
+    });
+    const displayed={...nextSnapshot,projects:displayedProjects};
+    const active=displayedProjects.filter(p=>!p.archived);
+    setSnapshot(displayed);
     setSnapshotVersion(n=>n+1);
     setDailyProjectId(id=>active.some(p=>p.id===id)?id:active[0]?.id);
     setSelected(prev=>prev?(active.find(p=>p.id===prev.id)??null):null);
     setRegistry(nextRegistry);
     setLoadError('');
     setSettings(prev=>settingsDirty.current?prev:nextSnapshot.settings);
+    return displayed;
    }catch(error){if(generation===loadGeneration.current)setLoadError(errorMessage(error));}
    finally{if(generation===loadGeneration.current)dashboardLoad.current=null;}
   });
   dashboardLoad.current={result};
   return result;
  },[api]);
- useEffect(()=>{let active=true;void load();const timer=setInterval(()=>void load(),5000);const cleanup:(()=>void)[]=[];
+ useEffect(()=>{let active=true;void load();const timer=setInterval(()=>{if(!manualRefresh.current)void load();},5000);const cleanup:(()=>void)[]=[];
   const register=(name:string,callback:(value:unknown)=>void)=>api.subscribe(name,callback).then(fn=>{if(active)cleanup.push(fn);else fn();});
   const openAttendancePrompt=(action:AttendanceAction)=>(value:unknown)=>{
    if(!active||!value||typeof value!=='object'||!('date' in value)||typeof value.date!=='string')return;
@@ -260,12 +284,12 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     ?prev:[...prev,{action,date,returnFocus:prev.length?prev[0].returnFocus:returnFocus}]);
   };
   void Promise.all([
-   register('dashboard-updated',()=>{if(active)void load(true);}),
+   register('dashboard-updated',()=>{if(active&&!manualRefresh.current)void load(true);}),
    register('open-settings',()=>setPage('settings')),
    register('checkin-prompt',openAttendancePrompt('checkIn')),
    register('checkout-prompt',openAttendancePrompt('checkOut')),
   ]).then(async()=>{if(active)await api.ready?.();}).catch(e=>{if(active){active=false;cleanup.splice(0).forEach(fn=>fn());setSubscriptionError('이벤트 연결에 실패했습니다: '+errorMessage(e));}});
-  return()=>{active=false;loadGeneration.current++;dashboardLoad.current=null;clearInterval(timer);cleanup.splice(0).forEach(fn=>fn());};
+  return()=>{active=false;loadGeneration.current++;dashboardLoad.current=null;goodProjects.current.clear();clearInterval(timer);cleanup.splice(0).forEach(fn=>fn());};
  },[api,load]);
  useLayoutEffect(()=>{if(attendancePrompt)declineRef.current?.focus();},[attendancePrompt]);
  useLayoutEffect(()=>{
@@ -282,6 +306,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  },[detailFocusRequest]);
  function openProject(project:ProjectProgress,checklist=false){
   setChecklistRequest(checklist?{projectId:project.id}:undefined);
+  setRefreshReview(undefined);
   setSelected(project);
   setPage('projects');
   if(!checklist)setDetailFocusRequest(request=>request+1);
@@ -301,7 +326,9 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const chartToday=useMemo(()=>localDate(snapshot?.now??new Date().toISOString()),[dailyProjectId,days,chartRefresh]);
  const dailyHistory=useProjectHistory(api,showObservedChart?overviewProjectId:undefined,days*24,chartRefresh,chartToday);
  const refreshChart=()=>setChartRefresh(n=>n+1);
- const detailHistory=useProjectHistory(api,page==='projects'?selected?.id:undefined,24,chartRefresh);
+ const managedDetail=page==='projects'&&selected?.progressMode==='managed';
+ const detailProgress=useOverviewProgress(knowledge,managedDetail?selected?.id:undefined,chartRefresh);
+ const detailHistory=useProjectHistory(api,page==='projects'&&!managedDetail?selected?.id:undefined,24,chartRefresh);
  async function perform(action:()=>Promise<unknown>,message?:string){setBusy(true);setError('');try{await action();if(message)setNotice(message);await load(true);return true;}catch(e){setError(String(e).replace(/^Error: /,''));return false;}finally{setBusy(false);}}
  async function answerAttendance(answer:boolean){
   if(!attendancePrompt||answeringAttendance.current)return;
@@ -321,6 +348,88 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     else setNotice(`${date} ${promptAction} 알림을 거절했습니다.`);
    }finally{answeringAttendance.current=false;}
   });
+ }
+ async function refreshWorkspace(projectId?:string){
+  if(manualRefresh.current||busy)return;
+  manualRefresh.current=true;
+  const generation=loadGeneration.current;
+  const previous=new Map((snapshot?.projects??[]).map(p=>[p.id,progressCounts(p)]));
+  setRefreshPhase(projectId?'갱신 중 · 프로젝트 자료를 다시 확인하고 있습니다.':'갱신 중 · 데몬과 프로젝트 자료를 확인하고 있습니다.');
+  try{
+   const daemon=(projectId?Promise.resolve(undefined):api.refresh()).then(value=>{
+    if(!projectId&&generation===loadGeneration.current){
+     const delayed=value&&typeof value==='object'&&'pollState' in value&&value.pollState==='delayed';
+     setRefreshPhase(delayed?'갱신 중 · 데몬 확인 지연, 프로젝트 자료를 확인하고 있습니다.':'갱신 중 · 데몬 조회 완료, 프로젝트 자료를 확인하고 있습니다.');
+    }
+    return value;
+   });
+   const preview=knowledge.readonlyPreview===true;
+   const sources=preview
+    ?Promise.resolve({sources:[] as RefreshSourceResult[]})
+    :knowledge.execute<{sources:RefreshSourceResult[]}>('refresh_project_sources',{projectId:projectId??null});
+   const [daemonResult,sourceResult]=await Promise.allSettled([daemon,sources]);
+   if(generation!==loadGeneration.current)return;
+   setRefreshPhase('갱신 중 · 프로젝트 결과를 불러오고 있습니다.');
+   const [latest,changesResult]=await Promise.all([
+    load(true),
+    knowledge.execute<{projects:ProjectRefreshReview[]}>('project_refresh_changes',{projectIds:projectId?[projectId]:[]})
+     .then(value=>({value}),error=>({error})),
+   ]);
+   if(generation!==loadGeneration.current)return;
+   const issues:string[]=[];
+   if(daemonResult.status==='rejected')issues.push('데몬 상태를 다시 확인하지 못했습니다. '+errorMessage(daemonResult.reason));
+   else if(daemonResult.value&&typeof daemonResult.value==='object'&&'pollState' in daemonResult.value&&daemonResult.value.pollState==='delayed')
+    issues.push('데몬 확인이 지연됐습니다.');
+   if(sourceResult.status==='rejected')issues.push('문서 폴더 확인 실패. '+errorMessage(sourceResult.reason));
+   if('error' in changesResult)issues.push('미반영 문서 조회 실패. '+errorMessage(changesResult.error));
+   if(!latest)issues.push('최신 대시보드를 읽지 못했습니다.');
+   const sourcesChecked=sourceResult.status==='fulfilled'?sourceResult.value.sources:[];
+   const reviews='value' in changesResult?changesResult.value.projects:[];
+   const sourceFailures=sourcesChecked.filter(s=>s.state!=='online');
+   for(const source of sourceFailures.filter(s=>!s.projectIds.length))issues.push(sourceIssue(source));
+   const rows=(latest?.projects??snapshot?.projects??[])
+    .filter(p=>!p.archived&&(!projectId||p.id===projectId))
+    .map(p=>{
+     const failures=sourceFailures.filter(s=>s.projectIds.includes(p.id));
+     const snapshotIssues=latest?(p.sourceErrors??[]):['최신 집계를 읽지 못했습니다.'];
+     const documentIssues=sourceResult.status==='rejected'?['문서 폴더를 확인하지 못했습니다.']:[];
+     const prior=previous.get(p.id);
+     return {projectId:p.id,name:p.name,review:reviews.find(r=>r.projectId===p.id),
+      updated:Boolean(latest&&prior&&progressCounts(p)!==prior),
+      issues:[...new Set([...snapshotIssues,...documentIssues,...failures.map(sourceIssue)])],
+      delayed:!snapshotIssues.length&&!documentIssues.length&&failures.length>0&&failures.every(s=>s.state==='delayed')};
+    });
+   setRefreshResult(last=>({issues,preview,projects:projectId?
+    [...(last?.projects??[]).filter(r=>r.projectId!==projectId),...rows]:rows}));
+   if(latest)refreshChart();
+  }catch(e){
+   if(generation===loadGeneration.current)setRefreshResult({projects:[],issues:[errorMessage(e)]});
+  }finally{
+   manualRefresh.current=false;
+   if(generation===loadGeneration.current)setRefreshPhase('');
+  }
+ }
+ function openRefreshReview(projectId:string){
+  const project=snapshot?.projects.find(p=>p.id===projectId&&!p.archived);
+  const review=refreshResult?.projects.find(r=>r.projectId===projectId)?.review;
+  if(!project||!review)return;
+  setFilter('');
+  openProject(project);
+  setRefreshReview({...review,requestId:++refreshSequence.current});
+ }
+ async function onRefreshApplied(projectId:string){
+  const latest=await load(true);
+  if(latest)refreshChart();
+  try{
+   const {projects}=await knowledge.execute<{projects:ProjectRefreshReview[]}>('project_refresh_changes',{projectIds:[projectId]});
+   const review=projects.find(p=>p.projectId===projectId);
+   setRefreshResult(previous=>previous?{...previous,projects:previous.projects.map(p=>p.projectId===projectId?{...p,review}:p)}:previous);
+   if(review)setRefreshReview(previous=>previous?.projectId===projectId?{...review,requestId:previous.requestId}:previous);
+  }catch(e){setError('남은 변경 문서를 읽지 못했습니다. '+errorMessage(e));}
+ }
+ function projectRefreshActions(projectId:string){
+  const result=refreshResult?.projects.find(p=>p.projectId===projectId);
+  return result&&(result.review?.documents.length||result.issues.length)?<div className="project-actions"><RefreshActions result={result} disabled={Boolean(refreshPhase)||busy} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)}/></div>:null;
  }
  const projects=useMemo(()=>snapshot?.projects.filter(p=>!p.archived&&p.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()))??[],[snapshot,filter]);
  const activeProjects=snapshot?.projects.filter(p=>!p.archived)??[];const monitors=registry?.monitors.filter(m=>!m.archived)??[];
@@ -372,8 +481,9 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   finally{setSettingsSaving(false);}
  }
  return <div className="app-shell"><aside className="sidebar"><div className="brand"><div className="brand-mark"><Code2 size={23}/></div><span>DevDock</span></div><nav aria-label="주요 탐색">{pages.map(p=><button key={p.id} aria-current={page===p.id?'page':undefined} className={page===p.id?'selected':''} onClick={()=>{setPage(p.id);setSelected(null);setFilter('');}}><p.icon size={18}/><span>{p.label}</span>{p.id==='projects'&&<small>{activeProjects.length}</small>}</button>)}</nav><div className="sidebar-bottom"><div className="local-tag"><span className="local-dot"/>로컬 워크스페이스</div><div className="version">DevDock <span>v0.1.0</span></div></div></aside>
- <div className="main-shell"><header className="topbar"><div className="breadcrumb">워크스페이스 <ChevronRight size={13}/><strong>{title}</strong></div><div className="topbar-actions"><span className="sync"><i/>{snapshot?'화면 갱신 '+time(snapshot.now):'연결 확인 중'}</span><button className="icon-button" aria-label="지금 확인" disabled={busy} onClick={()=>void perform(async()=>{await api.refresh();setChartRefresh(n=>n+1);})}><RefreshCw size={16} className={busy?'spin':''}/></button><div className="profile">D</div></div></header>
+ <div className="main-shell"><header className="topbar"><div className="breadcrumb">워크스페이스 <ChevronRight size={13}/><strong>{title}</strong></div><div className="topbar-actions"><span className="sync"><i/>{snapshot?'화면 갱신 '+time(snapshot.now):'연결 확인 중'}</span><button className="icon-button" aria-label="지금 확인" title="데몬과 프로젝트 자료 새로고침" disabled={busy||Boolean(refreshPhase)} onClick={()=>void refreshWorkspace()}><RefreshCw size={16} className={refreshPhase?'spin':''} aria-hidden="true"/></button><div className="profile">D</div></div></header>
  <main><div className="page-heading"><div><div className="eyebrow">{new Date(snapshot?.now??Date.now()).toLocaleDateString('ko-KR',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</div><h1>{page==='overview'?'워크스페이스 개요':title}</h1><p>{page==='overview'?'프로젝트의 흐름과 지금 필요한 확인을 한곳에서 살펴보세요.':page==='projects'?'현재 작업과 검증 근거를 구분해 진행상황을 확인합니다.':page==='monitors'?'프로젝트에 필요한 관측 항목을 연결하고 관리합니다.':'근태 확인 시간과 로컬 연결을 관리합니다.'}</p></div>{(page==='overview'||page==='projects'||page==='monitors')&&<button className="primary-button" onClick={e=>{mutationTrigger.current=e.currentTarget;setBaseRevision(registry?.revision);setEditing(null);setMonitorKind('checklist');setForm(page==='monitors'?'monitor':'project');}}><Plus size={16}/>{page==='monitors'?'항목 추가':'프로젝트 연결'}</button>}</div>
+ {(refreshPhase||refreshResult)&&<RefreshStatus phase={refreshPhase} result={refreshResult} onDismiss={()=>setRefreshResult(undefined)} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)} showActions={page==='settings'||page==='monitors'||(page==='projects'&&Boolean(filter))}/>}
  {snapshot?.verificationMode&&<div className="alert notice" role="status">검증 모드입니다. 실제 근태와 자동 시작 설정을 변경하지 않습니다.</div>}
  {subscriptionError&&<div className="alert error" role="alert">{subscriptionError}</div>}
  {loadError&&<div className="alert error" role="alert"><ShieldCheck size={17}/><span>{loadError}</span><button className="icon-button" aria-label="조회 오류 닫기" onClick={()=>setLoadError('')}><X size={15}/></button></div>}
@@ -387,7 +497,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     <div><h2 id="overview-projects-title">프로젝트 진행상황</h2><p>연결 {activeProjects.length}개 · 확인 필요 {activeProjects.filter(p=>p.blocked>0||p.sourceErrors?.length).length}개</p></div>
     <button className="text-button" onClick={()=>setPage('projects')}>전체 보기 <ArrowUpRight size={15}/></button>
    </div>
-   <ProgressRows projects={activeProjects} onAction={setProjectAction} onSelect={openProject}/>
+   <ProgressRows projects={activeProjects} onAction={setProjectAction} onSelect={openProject} refreshActions={projectRefreshActions}/>
   </section>
   <section className="panel daily-panel" aria-labelledby="daily-title">
    <div className="section-heading">
@@ -403,7 +513,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    {dailyProject?<div className="daily-panel-content">
     <h3 className="daily-selected">{dailyProject.name}</h3>
     <ProjectSource project={dailyProject} current/>
-    {documentChart?<KnowledgeHistory key={dailyProject.id} api={knowledge} project={dailyProject} progress={documentChart} refreshVersion={chartRefresh} onRefresh={refreshChart}/>
+    {documentChart?<KnowledgeHistory key={dailyProject.id+':'+(dailyProject.progressBasisId??'legacy')} api={knowledge} project={dailyProject} progress={documentChart} refreshVersion={chartRefresh} onRefresh={refreshChart}/>
      :managedChart&&overviewProgress?.error?<HistoryError message={overviewProgress.error} onRetry={refreshChart}/>
      :<>
       {dailyHistory.error&&<HistoryError message={(shownDays?`최근 ${shownDays}일 표시 중 · `:'')+dailyHistory.error.message} onRetry={dailyHistory.retry}/>}
@@ -423,7 +533,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  </>}
  {page==='projects'&&snapshot&&<>
   <div className="list-toolbar"><div className="search"><Search size={16}/><input ref={projectSearch} aria-label="프로젝트 검색" placeholder="프로젝트 검색" value={filter} onChange={e=>setFilter(e.target.value)}/></div><div className="source-actions"><span className="small">총 {projects.length}개 프로젝트</span><button type="button" className="subtle-button" disabled={!registry||activeProjects.length<2} onClick={e=>{if(registry)setOrderEditor({registry,opener:e.currentTarget});}}>순서 변경</button></div></div>
-  <section className="panel" aria-labelledby="projects-title"><h2 className="sr-only" id="projects-title">프로젝트 목록</h2><ProgressRows projects={projects} onAction={setProjectAction} onSelect={openProject} selection={{id:selected?.id,rowRef:selectedRow}}/></section>
+  <section className="panel" aria-labelledby="projects-title"><h2 className="sr-only" id="projects-title">프로젝트 목록</h2><ProgressRows projects={projects} onAction={setProjectAction} onSelect={openProject} selection={{id:selected?.id,rowRef:selectedRow}} refreshActions={projectRefreshActions}/></section>
   {selected&&<section className="panel detail" id="project-detail" aria-labelledby="project-detail-title">
    <div className="section-heading">
     <div><h2 id="project-detail-title" tabIndex={-1} ref={detailTitle}>{selected.name}</h2><p>{selected.root}</p></div>
@@ -434,11 +544,15 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     </div>
    </div>
    <ProjectActions project={selected} onAction={setProjectAction}/>
-   <ProjectKnowledge key={selected.id} api={knowledge} project={selected} refreshVersion={snapshotVersion} checklistRequest={checklistRequest?.projectId===selected.id?checklistRequest:undefined}><div className="detail-summary"><span>전체 {selected.total}개</span><span className={selected.verified?'good-text':undefined}>검증 완료 {selected.verified}</span><span>완료 보고 {selected.reportedComplete}</span><span>진행 중 {selected.inProgress}</span><span>막힘 {selected.blocked}</span></div>
+   <ProjectKnowledge key={selected.id} api={knowledge} project={selected} refreshVersion={snapshotVersion} checklistRequest={checklistRequest?.projectId===selected.id?checklistRequest:undefined} refreshReview={refreshReview?.projectId===selected.id?refreshReview:undefined} onRefreshApplied={()=>void onRefreshApplied(selected.id)}><div className="detail-summary"><span>전체 {selected.total}개</span><span className={selected.verified?'good-text':undefined}>검증 완료 {selected.verified}</span><span>완료 보고 {selected.reportedComplete}</span><span>진행 중 {selected.inProgress}</span><span>막힘 {selected.blocked}</span></div>
    <div className="detail-source"><ProjectSource project={selected}/></div>
    {selected.tasks.length?<ul className="task-list">{selected.tasks.map(t=><li key={t.id}><span className={'task-dot '+t.state}/><span>{t.title}</span><small>{t.verified?'검증 완료':taskLabels[t.state]??t.state}{t.verificationEvidence?.map(e=><span key={e.id}> · {e.kind} · {e.reference} · {e.success?'성공':'실패'} · {e.subjectRevision} · {e.verifiedAt}</span>)}</small></li>)}</ul>:<p className="empty-copy">연결된 상세 작업 목록이 없습니다.</p>}
    <h3 className="detail-subheading">프로젝트 진행 추이</h3>
-   {detailHistory.result?.state==='error'?<HistoryError message={detailHistory.result.message} onRetry={detailHistory.retry}/>
+   {managedDetail
+    ?detailProgress?.view
+     ?<KnowledgeHistory key={selected.id+':'+(selected.progressBasisId??'')} api={knowledge} project={selected} progress={detailProgress.view} refreshVersion={chartRefresh} onRefresh={refreshChart}/>
+     :detailProgress?.error?<HistoryError message={detailProgress.error} onRetry={refreshChart}/>:<p role="status">진행 이력을 불러오는 중입니다.</p>
+    :detailHistory.result?.state==='error'?<HistoryError message={detailHistory.result.message} onRetry={detailHistory.retry}/>
     :!detailHistory.result?<p className="empty-copy" role="status">진행 이력을 불러오는 중입니다.</p>
     :latestProgress?<><div className="detail-summary"><span>전체 작업 {latestProgress.total}</span><span>검증 완료 {latestProgress.verified}</span><span>완료 보고 {latestProgress.reportedComplete}</span><span>진행 중 {latestProgress.inProgress??'미기록'}</span></div><ProgressChart points={progressHistory}/>{progressHistory.some((p,i)=>i>0&&p.total!==progressHistory[i-1].total)&&<p className="empty-copy">전체 작업 수 변경: {progressHistory.filter((p,i)=>i>0&&p.total!==progressHistory[i-1].total).map(p=>`${time(p.at)} (${p.total}개)`).join(' · ')}</p>}<p className="empty-copy">변경이 기록된 시점만 표시합니다. 수치는 비율이 아닌 작업 개수입니다.</p></>
     :<p className="empty-copy">프로젝트 진행 이력이 아직 없습니다.</p>}

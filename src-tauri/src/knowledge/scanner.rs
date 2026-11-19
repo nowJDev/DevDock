@@ -4,7 +4,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -15,6 +15,34 @@ use uuid::Uuid;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
+const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const SCAN_BUSY: &str = "scan already running";
+const REFRESH_DELAYED: &str = "document_refresh_delayed";
+
+struct ScanRun<'a> {
+    id: &'a str,
+    revision: &'a Value,
+    executable: &'a Path,
+    force: bool,
+    worker_timeout: Duration,
+    deadline: Option<Instant>,
+}
+
+impl ScanRun<'_> {
+    fn timeout(&self) -> Result<Duration> {
+        let Some(deadline) = self.deadline else {
+            return Ok(self.worker_timeout);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(REFRESH_DELAYED.into());
+        }
+        Ok(remaining.min(self.worker_timeout))
+    }
+}
+
 pub fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -335,10 +363,69 @@ fn acquire(data: &Path, location: &str) -> Result<ScanLock> {
         .write(true)
         .create_new(true)
         .open(&path)
-        .map_err(|_| "scan already running")?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                SCAN_BUSY.into()
+            } else {
+                err(error)
+            }
+        })?;
     f.write_all(token.as_bytes()).map_err(err)?;
     Ok(ScanLock { path, token })
 }
+
+fn wait_for_lock(data: &Path, location: &str, deadline: Instant) -> Result<ScanLock> {
+    loop {
+        match acquire(data, location) {
+            Err(error) if error == SCAN_BUSY && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> Value {
+    let (state, detail) = match result {
+        Ok(value) => {
+            let detail = value["error"].as_str().or_else(|| {
+                value["errors"].as_array()?.iter().find_map(Value::as_str)
+            });
+            (
+                value["state"].as_str().unwrap_or("error").to_owned(),
+                detail.map(str::to_owned),
+            )
+        }
+        Err(error) if error == SCAN_BUSY || error == REFRESH_DELAYED => ("delayed".into(), None),
+        Err(error) => ("error".into(), Some(error)),
+    };
+    let reason = match state.as_str() {
+        "online" => None,
+        "offline" => Some("문서 폴더에 연결할 수 없습니다."),
+        "denied" => Some("문서 폴더를 읽을 권한이 없습니다."),
+        "invalidRoot" => Some("문서 폴더 경로를 확인해 주세요."),
+        "partial" => Some("일부 문서를 읽지 못했습니다."),
+        "timeout" => Some("문서 읽기 제한 시간을 초과했습니다."),
+        "delayed" => Some("문서 검사 중이거나 확인 제한 시간을 초과했습니다."),
+        _ if detail.as_deref() == Some("scan_config_conflict") => {
+            Some("문서 연결 설정이 변경됐습니다. 다시 확인해 주세요.")
+        }
+        _ => Some("문서 자료를 확인하지 못했습니다."),
+    };
+    let mut report = json!({
+        "sourceId":source["sourceId"],
+        "state":state,
+        "projectIds":projects
+    });
+    if let Some(reason) = reason {
+        report["reason"] = json!(reason);
+    }
+    if let Some(detail) = detail {
+        report["detail"] = json!(detail);
+    }
+    report
+}
+
 impl KnowledgeService {
     pub fn list_unlinked_documents(&self, page: u32) -> Result<Value> {
         let c = self.db()?;
@@ -453,12 +540,7 @@ impl KnowledgeService {
         Ok(json!({"removed":removed,"orphaned":orphaned}))
     }
     pub fn scan_document_sources(&self, ids: &[String], force: bool) -> Result<Value> {
-        self.scan_with_executable(
-            ids,
-            force,
-            &std::env::current_exe().map_err(err)?,
-            Duration::from_secs(30),
-        )
+        self.scan_with_executable(ids, force, &self.worker_executable()?, WORKER_TIMEOUT)
     }
     pub fn scan_with_executable(
         &self,
@@ -486,25 +568,35 @@ impl KnowledgeService {
         {
             return Err("source unavailable".into());
         }
+        let run = ScanRun {
+            id: &job,
+            revision: &cfg["revision"],
+            executable,
+            force,
+            worker_timeout: timeout,
+            deadline: None,
+        };
         let all = std::thread::scope(|scope| {
-            let handles:Vec<_>=["local","nas"].iter().map(|location|{let subset:Vec<_>=sources.iter().filter(|s|s["location"]==*location).cloned().collect();let cfg=&cfg;let job=&job;scope.spawn(move||->Result<Vec<Value>>{
-        if subset.is_empty(){return Ok(vec![])}let _lock=acquire(self.engine.data_dir(),location)?;let mut result=vec![];
-        for s in subset {
-          let stage=self.engine.data_dir().join("document-staging").join(Uuid::new_v4().to_string());fs::create_dir_all(&stage).map_err(err)?;let _cleanup=ScanStage(stage.clone());
-          let mut known=json!({});let c=self.db()?;let mut q=c.prepare("SELECT normalized_path,payload FROM documents WHERE source_id=?1").map_err(err)?;
-          for row in q.query_map([s["sourceId"].as_str().unwrap()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).map_err(err)? {let(p,v)=row.map_err(err)?;let mut v:Value=serde_json::from_str(&v).map_err(err)?;let key=v["path"].as_str().unwrap_or(&p).to_owned();known[s["sourceId"].as_str().unwrap()][key]=v.take();}
-          drop(q);drop(c);
-          let last=self.source_states()?["sources"].as_array().unwrap().iter().find(|v|v["sourceId"]==s["sourceId"]).cloned().unwrap_or(json!({}));
-          let rehash=force||last["lastHashAt"].as_str().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).is_none_or(|at|chrono::Utc::now().signed_duration_since(at).num_seconds()>=300);
-          let request=json!({"jobId":job,"revision":cfg["revision"],"sources":[s],"known":known,"force":rehash});write_json(&stage.join("request.json"),&request)?;
-          let mut cmd=Command::new(executable);cmd.arg("--document-scan-worker").arg(stage.join("request.json"));
-          match run_bounded(cmd,timeout) {
-             Ok(())=>{let v=read_json(&stage.join("result.json"))?;if v["jobId"]!=*job{return Err("scan job mismatch".into())}if let Err(error)=self.ingest_scan_result(v.clone(),&stage){if error!="scan_config_conflict"{self.update_source_state(s["sourceId"].as_str().unwrap(),Some(json!({"state":"error","error":error,"checkedAt":now()})),None)?;}return Err(error);}if rehash{self.update_source_state(s["sourceId"].as_str().unwrap(),None,Some(now()))?;}result.extend(v["sources"].as_array().unwrap().iter().cloned());},
-             Err(error)=>{let state=if error.contains("timeout"){"timeout"}else{"error"};self.update_source_state(s["sourceId"].as_str().unwrap(),Some(json!({"state":state,"error":error,"checkedAt":now()})),None)?;result.push(json!({"sourceId":s["sourceId"],"state":state}));}
-          }
-
-        }Ok(result)
-      })}).collect();
+            let handles: Vec<_> = ["local", "nas"]
+                .into_iter()
+                .map(|location| {
+                    let subset: Vec<_> = sources
+                        .iter()
+                        .filter(|source| source["location"] == location)
+                        .collect();
+                    let run = &run;
+                    scope.spawn(move || -> Result<Vec<Value>> {
+                        if subset.is_empty() {
+                            return Ok(vec![]);
+                        }
+                        let _lock = acquire(self.engine.data_dir(), location)?;
+                        subset
+                            .into_iter()
+                            .map(|source| self.scan_source(source, run))
+                            .collect()
+                    })
+                })
+                .collect();
             handles
                 .into_iter()
                 .map(|h| h.join().map_err(|_| "scan thread failed".to_string())?)
@@ -514,12 +606,268 @@ impl KnowledgeService {
             json!({"jobId":job,"state":"completed","sources":all.into_iter().flatten().collect::<Vec<_>>()}),
         )
     }
+
+    pub fn refresh_project_sources(&self, project_id: Option<&str>) -> Result<Value> {
+        let requested_at = chrono::Utc::now();
+        let started = Instant::now();
+        let registry = self.engine.registry()?;
+        let projects: Vec<_> = registry["projects"]
+            .as_array()
+            .ok_or("invalid project registry")?
+            .iter()
+            .filter(|project| project["archived"] != true)
+            .filter_map(|project| project["id"].as_str())
+            .filter(|id| project_id.is_none_or(|wanted| wanted == *id))
+            .collect();
+        if projects.is_empty() {
+            if project_id.is_some() {
+                return Err("project unavailable".into());
+            }
+            return Ok(json!({"sources":[]}));
+        }
+        let cfg = self.get_document_config()?;
+        let linked_before = self.global_source_project_ids()?;
+        let sources: Vec<_> = cfg["sources"]
+            .as_array()
+            .ok_or("invalid document configuration")?
+            .iter()
+            .filter(|source| source["enabled"] == true && source["archived"] != true)
+            .filter_map(|source| {
+                if source["scope"] == "global" {
+                    // 전역 문서의 신규 프로젝트 연결은 스캔에서 확인한다.
+                    if let (Some(project_id), Some(linked)) = (
+                        project_id,
+                        source["sourceId"].as_str().and_then(|id| linked_before.get(id)),
+                    ) {
+                        if !linked.contains(project_id) {
+                            return None;
+                        }
+                    }
+                    return Some((source, projects.as_slice()));
+                }
+                let id = source["projectId"].as_str()?;
+                projects.iter().position(|p| *p == id).map(|i| (source, &projects[i..=i]))
+            })
+            .collect();
+        let executable = self.worker_executable()?;
+        let job = Uuid::new_v4().to_string();
+        let run = ScanRun {
+            id: &job,
+            revision: &cfg["revision"],
+            executable: &executable,
+            force: true,
+            worker_timeout: WORKER_TIMEOUT,
+            deadline: Some(started + REFRESH_TIMEOUT),
+        };
+        let all = std::thread::scope(|scope| {
+            let handles: Vec<_> = ["local", "nas"]
+                .into_iter()
+                .map(|location| {
+                    let subset: Vec<_> = sources
+                        .iter()
+                        .copied()
+                        .filter(|(source, _)| source["location"] == location)
+                        .collect();
+                    let run = &run;
+                    scope.spawn(move || {
+                        self.refresh_location(
+                            location,
+                            subset,
+                            run,
+                            requested_at,
+                            started + LOCK_WAIT,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().map_err(|_| "scan thread failed".to_owned()))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut reports: Vec<_> = all.into_iter().flatten().collect();
+        if sources.iter().any(|(source, _)| source["scope"] == "global") {
+            let linked_after = self.global_source_project_ids()?;
+            for report in &mut reports {
+                let id = report["sourceId"].as_str().unwrap_or_default();
+                let previous = linked_before.get(id);
+                let current = linked_after.get(id);
+                if previous.is_some() || current.is_some() {
+                    report["projectIds"] = json!(projects.iter().copied().filter(|project| {
+                        previous.is_some_and(|ids| ids.contains(*project))
+                            || current.is_some_and(|ids| ids.contains(*project))
+                    }).collect::<Vec<_>>());
+                }
+            }
+        }
+        Ok(json!({"sources":reports}))
+    }
+
+    fn global_source_project_ids(&self) -> Result<HashMap<String, HashSet<String>>> {
+        let c = self.db()?;
+        let mut q = c.prepare(
+            "SELECT DISTINCT d.source_id, l.project_id
+               FROM document_project_links l
+               JOIN documents d USING(document_id)
+               JOIN document_sources s USING(source_id)
+              WHERE l.review_state='accepted'
+                AND json_extract(s.payload, '$.scope')='global'",
+        ).map_err(err)?;
+        let rows = q.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).map_err(err)?;
+        let mut linked: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (source, project) = row.map_err(err)?;
+            linked.entry(source).or_default().insert(project);
+        }
+        Ok(linked)
+    }
+
+    fn refresh_location(
+        &self,
+        location: &str,
+        sources: Vec<(&Value, &[&str])>,
+        run: &ScanRun<'_>,
+        requested_at: chrono::DateTime<chrono::Utc>,
+        lock_deadline: Instant,
+    ) -> Vec<Value> {
+        if sources.is_empty() {
+            return vec![];
+        }
+        let first = acquire(self.engine.data_dir(), location);
+        let shared_scan = first.as_ref().err().is_some_and(|error| error == SCAN_BUSY);
+        let lock = if shared_scan {
+            wait_for_lock(self.engine.data_dir(), location, lock_deadline)
+        } else {
+            first
+        };
+        let recent = shared_scan.then(|| self.source_states().ok()).flatten();
+        sources
+            .into_iter()
+            .map(|(source, projects)| {
+                let observed = recent.as_ref().and_then(|recent| {
+                    recent["sources"].as_array()?.iter().find(|state| {
+                        let after_request = |field: &str| {
+                            state[field]
+                                .as_str()
+                                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                                .is_some_and(|at| at >= requested_at)
+                        };
+                        state["sourceId"] == source["sourceId"]
+                            && state["state"] != "unknown"
+                            && after_request("checkedAt")
+                            && (state["state"] != "online" || after_request("lastHashAt"))
+                    })
+                });
+                let outcome = if let Some(observed) = observed {
+                    Ok(observed.clone())
+                } else {
+                    lock.as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|_| self.scan_source(source, run))
+                };
+                refresh_report(source, projects, outcome)
+            })
+            .collect()
+    }
+
+    fn scan_source(&self, source: &Value, run: &ScanRun<'_>) -> Result<Value> {
+        run.timeout()?;
+        let id = source["sourceId"].as_str().ok_or("missing source")?;
+        let stage = self
+            .engine
+            .data_dir()
+            .join("document-staging")
+            .join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&stage).map_err(err)?;
+        let _cleanup = ScanStage(stage.clone());
+        let rehash = run.force
+            || self.source_states()?["sources"]
+                .as_array()
+                .and_then(|sources| sources.iter().find(|state| state["sourceId"] == id))
+                .and_then(|last| last["lastHashAt"].as_str())
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_none_or(|at| chrono::Utc::now().signed_duration_since(at).num_seconds() >= 300);
+        let mut known = json!({});
+        if !rehash {
+            let c = self.db()?;
+            let mut q = c
+                .prepare("SELECT normalized_path,payload FROM documents WHERE source_id=?1")
+                .map_err(err)?;
+            let rows = q
+                .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?;
+            for row in rows {
+                let (path, text) = row.map_err(err)?;
+                let value: Value = serde_json::from_str(&text).map_err(err)?;
+                let key = value["path"].as_str().unwrap_or(&path).to_owned();
+                known[id][key] = value;
+            }
+        }
+        let request = json!({
+            "jobId":run.id,"revision":run.revision,"sources":[source],"known":known,"force":rehash
+        });
+        let request_path = stage.join("request.json");
+        write_json(&request_path, &request)?;
+        let mut command = Command::new(run.executable);
+        command.arg("--document-scan-worker").arg(request_path);
+        if let Err(error) = run_bounded(command, run.timeout()?) {
+            let state = if error == "document_worker_timeout" {
+                "timeout"
+            } else {
+                "error"
+            };
+            self.update_source_state(
+                id,
+                Some(json!({"state":state,"error":error,"checkedAt":now()})),
+                None,
+            )?;
+            return Ok(json!({"sourceId":id,"state":state,"error":error}));
+        }
+        let result = read_json(&stage.join("result.json"))?;
+        if result["jobId"] != run.id
+            || result["sources"].as_array().map(Vec::len) != Some(1)
+            || result["sources"][0]["sourceId"] != id
+        {
+            return Err("scan job mismatch".into());
+        }
+        let cache_deadline = run.deadline.map(|deadline| deadline.min(Instant::now() + LOCK_WAIT));
+        if let Err(error) = self.ingest_scan_result_before(&result, &stage, cache_deadline) {
+            if error != "scan_config_conflict" && (run.deadline.is_none() || error != SCAN_BUSY) {
+                self.update_source_state(
+                    id,
+                    Some(json!({"state":"error","error":error,"checkedAt":now()})),
+                    None,
+                )?;
+            }
+            return Err(error);
+        }
+        if rehash {
+            self.update_source_state(id, None, Some(now()))?;
+        }
+        Ok(result["sources"][0].clone())
+    }
+
     pub fn ingest_scan_result(&self, v: Value, stage: &Path) -> Result<Value> {
+        self.ingest_scan_result_before(&v, stage, None)?;
+        Ok(v)
+    }
+
+    fn ingest_scan_result_before(
+        &self,
+        v: &Value,
+        stage: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         let cfg = self.get_document_config()?;
         if v["revision"] != cfg["revision"] {
             return Err("scan_config_conflict".into());
         }
-        let _cache_lock = acquire(self.engine.data_dir(), "cache")?;
+        let _cache_lock = match deadline {
+            Some(deadline) => wait_for_lock(self.engine.data_dir(), "cache", deadline),
+            None => acquire(self.engine.data_dir(), "cache"),
+        }?;
         let cache = self.engine.data_dir().join("document-cache");
         fs::create_dir_all(&cache).map_err(err)?;
         let mut cache_size = fs::read_dir(&cache)
@@ -667,7 +1015,7 @@ impl KnowledgeService {
             self.update_source_state(s["sourceId"].as_str().unwrap(), Some(s.clone()), None)?;
         }
         self.record_observed_progress()?;
-        Ok(v)
+        Ok(())
     }
     fn update_source_state(
         &self,

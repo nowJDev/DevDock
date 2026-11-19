@@ -22,9 +22,44 @@ struct Selection {
     mode: String,
     #[serde(default)]
     correction: bool,
+    #[serde(default)]
+    recheck_sources: bool,
 }
 fn history_mode() -> String {
     "history".into()
+}
+
+fn applied_import(c: &Connection, selection: &Selection) -> Result<Option<Value>> {
+    let previous: Option<(String, String, i64)> = c
+        .query_row(
+            "SELECT batch_id,payload,active FROM import_batches WHERE idempotency_key=?1",
+            [&selection.idempotency_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some((id, text, active)) = previous else {
+        return Ok(None);
+    };
+    let old: Value = serde_json::from_str(&text).map_err(err)?;
+    if old["jobId"] != selection.job_id
+        || old["candidateIds"] != json!(selection.candidate_ids)
+        || old["mode"] != selection.mode
+        || old["correction"] != selection.correction
+    {
+        return Err("idempotency_key_conflict".into());
+    }
+    Ok(Some(
+        json!({"batchId":id,"active":active==1,"duplicate":true}),
+    ))
+}
+
+fn apply_job(c: &Connection, selection: &Selection) -> Result<Value> {
+    let job = jobs::load_job(c, &selection.job_id)?;
+    if job["state"] != "completed" || job["kind"] != "progressAnalysis" {
+        return Err("analysis not review ready".into());
+    }
+    Ok(job)
 }
 pub(crate) fn validate_changes(kind: &str, changes: &Value) -> Result<()> {
     let fields: &[&str] = match kind {
@@ -131,34 +166,54 @@ impl KnowledgeService {
         {
             return Err("invalid import selection".into());
         }
+        if selection.recheck_sources {
+            if selection.mode != "current" {
+                return Err("source recheck requires current progress mode".into());
+            }
+            let c = self.db()?;
+            if let Some(previous) = applied_import(&c, &selection)? {
+                return Ok(previous);
+            }
+            let job = apply_job(&c, &selection)?;
+            self.validate_job_current(&c, &job)?;
+            if job["expectedProjectRevision"] != selection.expected_project_revision {
+                return Err("import_revision_conflict".into());
+            }
+            let mut required_sources = HashSet::new();
+            for version in job["inputVersionIds"].as_array().ok_or("missing inputs")? {
+                let source = c.query_row(
+                    "SELECT d.source_id FROM document_versions v JOIN documents d USING(document_id)
+                     WHERE v.version_id=?1",
+                    [version.as_str().ok_or("invalid input version")?],
+                    |row| row.get::<_, String>(0),
+                ).map_err(err)?;
+                required_sources.insert(source);
+            }
+            drop(c);
+            let project = job["projectId"].as_str().ok_or("project missing")?;
+            let scanned = self.refresh_project_sources(Some(project))?;
+            if !required_sources.into_iter().all(|needed| {
+                scanned["sources"].as_array().is_some_and(|sources| {
+                    sources
+                        .iter()
+                        .any(|source| source["sourceId"] == needed && source["state"] == "online")
+                })
+            }) {
+                return Err("analysis_source_recheck_failed".into());
+            }
+        }
         let mut c = self.db()?;
         let tx = c
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err)?;
-        let previous: Option<(String, String, i64)> = tx
-            .query_row(
-                "SELECT batch_id,payload,active FROM import_batches WHERE idempotency_key=?1",
-                [&selection.idempotency_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(err)?;
-        if let Some((id, text, active)) = previous {
-            let old: Value = serde_json::from_str(&text).map_err(err)?;
-            if old["jobId"] != selection.job_id
-                || old["candidateIds"] != json!(selection.candidate_ids)
-                || old["mode"] != selection.mode
-                || old["correction"] != selection.correction
-            {
-                return Err("idempotency_key_conflict".into());
-            }
-            return Ok(json!({"batchId":id,"active":active==1,"duplicate":true}));
+        if let Some(previous) = applied_import(&tx, &selection)? {
+            return Ok(previous);
         }
-        let job = jobs::load_job(&tx, &selection.job_id)?;
-        if job["state"] != "completed" || job["kind"] != "progressAnalysis" {
-            return Err("analysis not review ready".into());
-        }
+        let job = apply_job(&tx, &selection)?;
         self.validate_job_current(&tx, &job)?;
+        if selection.mode == "current" {
+            self.validate_current_progress_inputs(&tx, &job)?;
+        }
         if job["expectedProjectRevision"] != selection.expected_project_revision {
             return Err("import_revision_conflict".into());
         }
@@ -176,6 +231,8 @@ impl KnowledgeService {
         )
         .map_err(err)?;
         let mut seen = HashSet::new();
+        let mut current_tasks = HashSet::new();
+        let mut current_spans = Vec::new();
         for id in &selection.candidate_ids {
             if !seen.insert(id) {
                 return Err("duplicate selected candidate".into());
@@ -296,6 +353,10 @@ impl KnowledgeService {
                     tx.execute("INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![Uuid::new_v4().to_string(),project,basis_id,basis["version"].as_i64(),date,counts["total"].as_i64(),counts["verified"].as_i64(),counts["reportedComplete"].as_i64(),origin,batch_id,point.to_string()]).map_err(err)?;
                 }
                 ("current", "currentTaskUpdate") => {
+                    let task_id = changes["taskId"].as_str().ok_or("missing task id")?;
+                    if !current_tasks.insert(task_id.to_owned()) {
+                        return Err("conflicting current task updates".into());
+                    }
                     let basis_id = job["basisId"]
                         .as_str()
                         .ok_or("current task requires basis")?;
@@ -307,7 +368,7 @@ impl KnowledgeService {
                         .as_array()
                         .unwrap()
                         .iter()
-                        .find(|t| t["taskId"] == changes["taskId"])
+                        .find(|t| t["taskId"] == task_id)
                         .cloned()
                         .ok_or("unknown current task")?;
                     if task["revision"] != changes["expectedTaskRevision"]
@@ -324,6 +385,7 @@ impl KnowledgeService {
                         &task,
                         Some(&batch_id),
                     )?;
+                    current_spans.extend(spans.iter().cloned());
                 }
                 ("basis", "basisDefinition") => {
                     let mut value = changes.clone();
@@ -372,6 +434,9 @@ impl KnowledgeService {
         )
         .map_err(err)?;
         progress::bump(&tx, project, selection.expected_project_revision)?;
+        if !current_spans.is_empty() && jobs::control(&tx, project)?["mode"] == "managed" {
+            record_approved_current(&tx, project, &job, &batch_id, current_spans)?;
+        }
         // This job advanced the revision itself; remaining candidates still use the same inputs.
         tx.execute("UPDATE analysis_jobs SET payload=json_set(payload,'$.expectedProjectRevision',?1) WHERE job_id=?2",
             params![selection.expected_project_revision+1,selection.job_id]).map_err(err)?;
@@ -590,7 +655,13 @@ impl KnowledgeService {
         let rank = |v: &Value| match v["origin"].as_str() {
             Some("correction") => 3,
             Some("observed") => 2,
+            Some("reconstructed") if v["approvedCurrent"] == true => 2,
             _ => 1,
+        };
+        let captured_at = |point: &Value| {
+            point["capturedAt"]
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
         };
         for point in &raw {
             let key = (
@@ -604,8 +675,7 @@ impl KnowledgeService {
             );
             if selected.get(&key).is_none_or(|old| {
                 rank(point) > rank(old)
-                    || (rank(point) == rank(old)
-                        && point["capturedAt"].as_str() > old["capturedAt"].as_str())
+                    || (rank(point) == rank(old) && captured_at(point) >= captured_at(old))
             }) {
                 selected.insert(key, point.clone());
             }
@@ -621,6 +691,39 @@ impl KnowledgeService {
             json!({"projectId":project,"basisId":basis,"from":from,"through":through,"points":selected.into_values().collect::<Vec<_>>(),"comparisons":raw,"workEntries":work}),
         )
     }
+}
+fn record_approved_current(
+    c: &Connection,
+    project: &str,
+    job: &Value,
+    batch: &str,
+    mut spans: Vec<SourceSpan>,
+) -> Result<()> {
+    let basis = job["basisId"].as_str().ok_or("approval basis missing")?;
+    let version = job["basisVersion"]
+        .as_i64()
+        .ok_or("approval version missing")?;
+    let counts = progress::counts(&progress::load_basis_version(
+        c,
+        project,
+        basis,
+        Some(version),
+    )?);
+    let captured_at = chrono::Local::now();
+    let date = captured_at.date_naive().to_string();
+    let mut seen = HashSet::new();
+    spans.retain(|span| seen.insert((span.version_id.clone(), span.locator.to_string())));
+    let point = json!({
+        "date":date, "basisVersion":version, "counts":counts, "origin":"reconstructed",
+        "coverage":"complete", "approvedCurrent":true, "sourceSpans":spans,
+        "capturedAt":captured_at.to_rfc3339(),
+    });
+    c.execute(
+        "INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reconstructed',?9,?10)",
+        params![Uuid::new_v4().to_string(), project, basis, version, date, counts["total"].as_i64(),
+            counts["verified"].as_i64(), counts["reportedComplete"].as_i64(), batch, point.to_string()],
+    ).map_err(err)?;
+    Ok(())
 }
 fn replay(c: &Connection, project: &str) -> Result<()> {
     let mut q=c.prepare("SELECT basis_id,version,payload FROM progress_bases WHERE project_id=?1 AND COALESCE(json_extract(payload,'$.inactive'),0)=0").map_err(err)?;

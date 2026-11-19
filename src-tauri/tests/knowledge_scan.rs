@@ -98,6 +98,63 @@ fn offline_keeps_last_valid_cache() {
         1
     );
 }
+
+#[test]
+fn project_refresh_reports_offline_nas_without_losing_local_results() {
+    let (_d, e, root) = fixture();
+    let local = Path::new(&root).join("../local");
+    fs::create_dir(&local).unwrap();
+    let local = local.canonicalize().unwrap();
+    fs::write(local.join("checklist.md"), "- [x] T1").unwrap();
+    let k = e.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    k.upsert_document_source(json!({"sourceId":"local","scope":"project","projectId":"p","location":"local","root":local,"roles":["checklist"],"enabled":true}), 1).unwrap();
+    fs::rename(&root, format!("{root}-offline")).unwrap();
+
+    let value = k.refresh_project_sources(Some("p")).unwrap();
+    let result = value["sources"].as_array().unwrap();
+    assert_eq!(result.len(), 2);
+    let local = result.iter().find(|item| item["sourceId"] == "local").unwrap();
+    let nas = result.iter().find(|item| item["sourceId"] == "s").unwrap();
+    assert_eq!(local["state"], "online");
+    assert_eq!(nas["state"], "offline");
+    assert_eq!(nas["projectIds"], json!(["p"]));
+    assert!(nas["reason"].is_string());
+    assert_eq!(k.list_project_documents("p", 0).unwrap()["documents"][0]["path"], "checklist.md");
+}
+
+#[test]
+fn project_refresh_limits_the_retry_to_relevant_global_sources() {
+    let (dir, e, _) = fixture();
+    let shared = dir.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("note.md"), "일반 작업 기록").unwrap();
+    e.mutate(
+        json!({"entity":"project","action":"upsert","value":{"id":"other","name":"Another Project","root":shared}}),
+        None,
+    )
+    .unwrap();
+    let k = e.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    k.upsert_document_source(json!({"sourceId":"shared","scope":"global","location":"local","root":shared,"roles":["dailyLog"],"enabled":true}), 1).unwrap();
+    k.refresh_project_sources(None).unwrap();
+    let doc = k.list_unlinked_documents(0).unwrap();
+    let id = doc["documents"][0]["documentId"].as_str().unwrap();
+    k.set_document_project_link("other", id, true, 0).unwrap();
+    fs::rename(&shared, dir.path().join("shared-offline")).unwrap();
+
+    let retry = k.refresh_project_sources(Some("p")).unwrap();
+    assert_eq!(retry["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(retry["sources"][0]["sourceId"], "s");
+    let all = k.refresh_project_sources(None).unwrap();
+    let global = all["sources"]
+        .as_array().unwrap().iter()
+        .find(|result| result["sourceId"] == "shared").unwrap();
+    assert_eq!(global["state"], "offline");
+    assert_eq!(global["projectIds"], json!(["other"]));
+}
 #[test]
 fn source_revision_change_rejects_scan_result() {
     let (_d, e, _root) = fixture();

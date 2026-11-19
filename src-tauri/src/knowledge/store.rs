@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS document_scan_state(source_id TEXT PRIMARY KEY REFERE
 CREATE TABLE IF NOT EXISTS documents(document_id TEXT PRIMARY KEY,source_id TEXT NOT NULL REFERENCES document_sources(source_id) ON DELETE RESTRICT,normalized_path TEXT NOT NULL,payload TEXT NOT NULL CHECK(json_valid(payload)),UNIQUE(source_id,normalized_path));
 CREATE TABLE IF NOT EXISTS document_versions(version_id TEXT PRIMARY KEY,document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE RESTRICT,sha256 TEXT NOT NULL,cache_path TEXT NOT NULL,bytes INTEGER NOT NULL CHECK(bytes>=0),captured_at TEXT NOT NULL,authored_date TEXT,kind TEXT NOT NULL,payload TEXT NOT NULL CHECK(json_valid(payload)),UNIQUE(document_id,sha256));
 CREATE TABLE IF NOT EXISTS document_project_links(document_id TEXT NOT NULL REFERENCES documents(document_id) ON DELETE RESTRICT,project_id TEXT NOT NULL,method TEXT NOT NULL,review_state TEXT NOT NULL CHECK(review_state IN ('pending','accepted','rejected','conflict')),PRIMARY KEY(document_id,project_id));
+CREATE TABLE IF NOT EXISTS project_refresh_acknowledgments(project_id TEXT NOT NULL,version_id TEXT NOT NULL REFERENCES document_versions(version_id) ON DELETE CASCADE,acknowledged_at TEXT NOT NULL,PRIMARY KEY(project_id,version_id));
 CREATE TABLE IF NOT EXISTS document_version_pins(version_id TEXT NOT NULL REFERENCES document_versions(version_id) ON DELETE RESTRICT,owner TEXT NOT NULL,PRIMARY KEY(version_id,owner));
 CREATE TABLE IF NOT EXISTS progress_bases(basis_id TEXT NOT NULL,version INTEGER NOT NULL CHECK(version>=1),project_id TEXT NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('summary','development','feature','acceptance','legacy')),payload TEXT NOT NULL CHECK(json_valid(payload)),PRIMARY KEY(basis_id,version));
 CREATE TABLE IF NOT EXISTS basis_tasks(basis_id TEXT NOT NULL,version INTEGER NOT NULL,task_id TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>=0),state TEXT NOT NULL CHECK(state IN ('pending','inProgress','blocked','reportedComplete','cancelled')),payload TEXT NOT NULL CHECK(json_valid(payload)),PRIMARY KEY(basis_id,version,task_id),FOREIGN KEY(basis_id,version) REFERENCES progress_bases(basis_id,version) ON DELETE RESTRICT);
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS report_requests(request_id TEXT PRIMARY KEY,job_id TE
 CREATE TABLE IF NOT EXISTS document_publish_jobs(job_id TEXT PRIMARY KEY,project_id TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL CHECK(json_valid(payload)));
 CREATE TABLE IF NOT EXISTS document_publish_items(job_id TEXT NOT NULL REFERENCES document_publish_jobs(job_id) ON DELETE RESTRICT,relative_path TEXT NOT NULL,payload TEXT NOT NULL CHECK(json_valid(payload)),PRIMARY KEY(job_id,relative_path));
 CREATE INDEX IF NOT EXISTS knowledge_versions_document ON document_versions(document_id,captured_at);
+CREATE INDEX IF NOT EXISTS knowledge_refresh_ack_version ON project_refresh_acknowledgments(version_id);
 CREATE INDEX IF NOT EXISTS knowledge_history_project ON project_progress_points(project_id,date);
 "#).map_err(err)?;
     tx.execute(

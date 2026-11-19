@@ -5,7 +5,8 @@ pub fn verification_mode(debug: bool, safe: bool) -> bool {
 use std::{
     ffi::OsString,
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Condvar, Mutex},
+    time::Duration,
 };
 pub fn data_directory(
     override_dir: Option<OsString>,
@@ -23,19 +24,35 @@ pub fn data_directory_from_env() -> Result<PathBuf, String> {
     )
 }
 #[derive(Default)]
-pub struct PollGate(AtomicBool);
-pub struct PollGuard<'a>(&'a AtomicBool);
+pub struct PollGate {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+pub struct PollGuard<'a>(&'a PollGate);
 impl PollGate {
     pub fn try_acquire(&self) -> Option<PollGuard<'_>> {
-        self.0
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| PollGuard(&self.0))
+        let mut held = self.held.try_lock().ok()?;
+        self.take(&mut held)
+    }
+    pub fn acquire_for(&self, wait: Duration) -> Option<PollGuard<'_>> {
+        let held = self.held.lock().ok()?;
+        let (mut held, _) = self.released.wait_timeout_while(held, wait, |held| *held).ok()?;
+        self.take(&mut held)
+    }
+    fn take(&self, held: &mut bool) -> Option<PollGuard<'_>> {
+        if *held {
+            return None;
+        }
+        *held = true;
+        Some(PollGuard(self))
     }
 }
 impl Drop for PollGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Ok(mut held) = self.0.held.lock() {
+            *held = false;
+            self.0.released.notify_one();
+        }
     }
 }
 pub fn checkout_prompt_allowed(snapshot: &serde_json::Value, date: &str) -> bool {
@@ -531,16 +548,21 @@ pub mod desktop {
     pub async fn refresh_now(app: AppHandle, s: State<'_, Runtime>) -> Result<Value, String> {
         let r = s.inner().clone();
         let v = blocking(move || {
-            poll(&r);
-            r.engine.snapshot()
+            let completed = poll(&r, Duration::from_secs(5));
+            Ok(json!({"pollState": if completed { "completed" } else { "delayed" }}))
         })
         .await?;
         changed(&app);
         Ok(v)
     }
-    fn poll(r: &Runtime) {
-        let Some(_guard) = r.poll_gate.try_acquire() else {
-            return;
+    fn poll(r: &Runtime, wait: Duration) -> bool {
+        let guard = if wait.is_zero() {
+            r.poll_gate.try_acquire()
+        } else {
+            r.poll_gate.acquire_for(wait)
+        };
+        let Some(_guard) = guard else {
+            return false;
         };
         let cli = daemon::locate_cli();
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
@@ -567,10 +589,11 @@ pub mod desktop {
             }
             let _ = r.engine.record_observation(observation);
         }
+        true
     }
     pub async fn refresh_background(app: AppHandle, r: Runtime) -> Result<(), String> {
         blocking(move || {
-            poll(&r);
+            poll(&r, Duration::ZERO);
             Ok(json!({}))
         })
         .await?;
@@ -626,7 +649,7 @@ pub mod desktop {
         });
         std::thread::spawn(move || loop {
             let tick = std::time::Instant::now();
-            poll(&r);
+            poll(&r, Duration::ZERO);
             if !r.safe {
                 if let Ok(s) = r.engine.evaluate_schedule(&Local::now().to_rfc3339()) {
                     let date = s["date"].as_str().unwrap_or("");

@@ -913,11 +913,20 @@ impl Engine {
         Ok(latest.into_values().map(|(_, point)| point).collect())
     }
     pub fn snapshot(&self) -> R<Value> {
+        self.snapshot_inner(None)
+    }
+
+    pub(crate) fn refresh_cutover_snapshot(&self, project: &str) -> R<Value> {
+        self.snapshot_inner(Some(project))
+    }
+
+    fn snapshot_inner(&self, legacy_project: Option<&str>) -> R<Value> {
         let reg = self.registry()?;
-        let settings = self.settings()?;
+        let record = legacy_project.is_none();
+        let settings = if record { self.settings()? } else { Value::Null };
         let mut c = self.db()?;
         let mut daemons = Vec::new();
-        for id in ["A", "B"] {
+        for id in ["A", "B"].into_iter().filter(|_| record) {
             let obs:Option<String>=c.query_row("SELECT data FROM observations WHERE daemon_id=?1 ORDER BY julianday(at) DESC,id DESC LIMIT 1",[id],|r|r.get(0)).optional().map_err(err)?;
             let ob = obs
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1046,7 +1055,7 @@ impl Engine {
             .to_rfc3339_opts(SecondsFormat::Nanos, true);
         for m in reg["monitors"].as_array().unwrap() {
             let mid = m["id"].as_str().unwrap_or("");
-            if m["archived"] == true {
+            if m["archived"] == true || legacy_project.is_some_and(|id| m["projectId"] != id) {
                 continue;
             }
             if m["enabled"] != true {
@@ -1092,7 +1101,7 @@ impl Engine {
                     let metric = v["metrics"].as_array().and_then(|a| a.first());
                     let checked = now();
                     monitor_statuses.insert(mid.into(),json!({"state":metric.and_then(|m|m["state"].as_str()).unwrap_or("healthy"),"value":metric.map(|m|&m["value"]),"unit":metric.map(|m|&m["unit"]),"reason":"","checkedAt":checked}));
-                    for metric in v["metrics"].as_array().into_iter().flatten() {
+                    for metric in v["metrics"].as_array().into_iter().flatten().filter(|_| record) {
                         let data = json!({"observedAt":checked,"value":metric["value"],"unit":metric["unit"],"metricId":metric["id"],"transportState":metric["state"]});
                         c.execute(
                             "INSERT INTO observations(daemon_id,at,data) VALUES(?1,?2,?3)",
@@ -1112,23 +1121,25 @@ impl Engine {
                     }
                     let checked = now();
                     monitor_statuses.insert(mid.into(),json!({"state":"unknown","value":null,"unit":null,"reason":reason,"checkedAt":checked}));
-                    let data =
-                        json!({"observedAt":checked,"value":null,"transportState":"unknown"});
-                    c.execute(
-                        "INSERT INTO observations(daemon_id,at,data) VALUES(?1,?2,?3)",
-                        params![mid, checked, data.to_string()],
-                    )
-                    .map_err(err)?;
+                    if record {
+                        let data =
+                            json!({"observedAt":checked,"value":null,"transportState":"unknown"});
+                        c.execute(
+                            "INSERT INTO observations(daemon_id,at,data) VALUES(?1,?2,?3)",
+                            params![mid, checked, data.to_string()],
+                        )
+                        .map_err(err)?;
+                    }
                 }
             }
         }
         let mut projects = Vec::new();
         for p in reg["projects"].as_array().unwrap() {
-            if p["archived"] == true {
+            if p["archived"] == true || legacy_project.is_some_and(|id| p["id"] != id) {
                 continue;
             }
             let id = p["id"].as_str().unwrap_or("");
-            if self.knowledge().is_managed_project(id)? {
+            if record && self.knowledge().is_managed_project(id)? {
                 let view = self.knowledge().get_project_progress(id, None)?;
                 let mut out = p.clone();
                 for key in [
@@ -1147,6 +1158,13 @@ impl Engine {
                     .map(|t| {
                         let mut t = t.clone();
                         t["id"] = t["taskId"].clone();
+                        if t["revision"] == 1 {
+                            if let Some(legacy) = t["legacyVerificationEvidence"].as_array().cloned() {
+                                if let Some(evidence) = t["verificationEvidence"].as_array_mut() {
+                                    evidence.extend(legacy);
+                                }
+                            }
+                        }
                         t
                     })
                     .collect::<Vec<_>>());
@@ -1360,7 +1378,7 @@ impl Engine {
             let valid = errors.is_empty();
             out["sourceErrors"] = json!(errors);
             out["tasks"] = json!(tasks);
-            if valid {
+            if valid && record {
                 let tx = c
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(err)?;
@@ -1391,6 +1409,9 @@ impl Engine {
                 tx.commit().map_err(err)?;
             }
             projects.push(out);
+        }
+        if !record {
+            return Ok(json!({"registryRevision":reg["revision"],"projects":projects}));
         }
         let mut stmt = c
             .prepare("SELECT attempt_id,date,action,state,result FROM runs ORDER BY date DESC")

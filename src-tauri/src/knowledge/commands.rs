@@ -120,6 +120,27 @@ enum Command {
         #[serde(default)]
         force: bool,
     },
+    RefreshProjectSources {
+        project_id: Option<String>,
+    },
+    ProjectRefreshChanges {
+        #[serde(default)]
+        project_ids: Vec<String>,
+    },
+    AcknowledgeRefreshDocuments {
+        project_id: String,
+        version_ids: Vec<String>,
+        expected_project_revision: i64,
+    },
+    PreviewRefreshCutover {
+        project_id: String,
+        basis_id: Option<String>,
+    },
+    ApplyRefreshCutover {
+        project_id: String,
+        basis_id: Option<String>,
+        token: String,
+    },
     ListProjectDocuments {
         project_id: String,
         #[serde(default)]
@@ -242,6 +263,8 @@ pub fn read_only(input: &Value) -> bool {
                 | "get_project_history"
                 | "preview_legacy_archive"
                 | "list_unlinked_documents"
+                | "project_refresh_changes"
+                | "preview_refresh_cutover"
         )
     )
 }
@@ -356,6 +379,23 @@ impl KnowledgeService {
             ),
             Command::ScanDocumentSources { source_ids, force } => {
                 self.scan_document_sources(&source_ids, force)
+            }
+            Command::RefreshProjectSources { project_id } => {
+                self.refresh_project_sources(project_id.as_deref())
+            }
+            Command::ProjectRefreshChanges { project_ids } => {
+                self.project_refresh_changes(&project_ids)
+            }
+            Command::AcknowledgeRefreshDocuments {
+                project_id,
+                version_ids,
+                expected_project_revision,
+            } => self.acknowledge_refresh_documents(&project_id, &version_ids, expected_project_revision),
+            Command::PreviewRefreshCutover { project_id, basis_id } => {
+                self.preview_refresh_cutover(&project_id, basis_id.as_deref())
+            }
+            Command::ApplyRefreshCutover { project_id, basis_id, token } => {
+                self.apply_refresh_cutover(&project_id, basis_id.as_deref(), &token)
             }
             Command::ListProjectDocuments { project_id, page } => {
                 self.list_project_documents(&project_id, page)
