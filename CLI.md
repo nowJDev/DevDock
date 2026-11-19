@@ -99,7 +99,9 @@ PowerShell에서 보고 요청을 조회하는 예시입니다. 위에서 설정
 
 ## NAS 게시 초안
 
-1. 앱에서 **문서 업데이트 → Codex 게시 초안 요청**을 실행합니다.
+프로젝트에서 **문서 업데이트 → 복사**를 누르면 선택한 NAS 경로가 담긴 요청문을 Codex에 붙여넣을 수 있습니다.
+
+1. 앱의 게시 검토 기능을 쓰려면 **문서 업데이트 → NAS 게시·복구 관리 → Codex 게시 초안 요청**을 실행합니다.
 2. 현재 Codex에서 `analysis get`과 `analysis claim`으로 게시 대상과 원문을 확인합니다. 두 명령에 `jobId`를 전달하며, `claim`에는 `owner`도 전달합니다.
 3. `documents publish-submit --input draft.json`으로 초안을 제출합니다. `draft.json`에는 `jobId`, `leaseToken`, `result`가 필요하고, `result.patches`에는 근거가 연결된 변경을 담습니다.
 4. 앱에서 변경 전후와 선택한 파일을 확인한 뒤 게시합니다. 앱의 게시 기록에서 파일별 결과를 확인할 수 있습니다.

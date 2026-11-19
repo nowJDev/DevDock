@@ -42,7 +42,45 @@ it('opens the selected NAS folder editor when publish targets are missing',async
   const user=userEvent.setup();
   render(<App api={dashboardFixture()} knowledge={f.api}/>);
   await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 문서 업데이트'}));
+  await user.click(await screen.findByRole('button',{name:'NAS 게시·복구 관리'}));
   await user.click(await screen.findByRole('button',{name:'문서 연결 설정 열기'}));
   expect(await screen.findByLabelText('문서 폴더 경로')).toHaveValue(folder);
   expect(screen.getByLabelText('문서 폴더 경로')).toHaveFocus();
+});
+
+it('shows and copies the registered project NAS path without creating a publish request',async()=>{
+  const folder=String.raw`\\nas.example.test\업무\현장 문서`;
+  const second=String.raw`\\nas.example.test\업무\검토 기록`;
+  const execute=vi.fn(async()=>({defaultNasFolderSourceId:'preferred'}));
+  const f=knowledgeFixture({execute:execute as unknown as ReturnType<typeof knowledgeFixture>['api']['execute']});
+  const source={scope:'project' as const,projectId:'p',location:'nas' as const,roles:['dailyLog'],enabled:true};
+  f.setConfig({revision:1,nasIntervalSec:30,localIntervalSec:5,sources:[
+    {...source,sourceId:'first',root:second},
+    {...source,sourceId:'preferred',root:folder},
+    {...source,sourceId:'other-project',projectId:'other',root:'C:/other'},
+    {...source,sourceId:'disabled',enabled:false,root:'C:/disabled'},
+    {...source,sourceId:'archived',archived:true,root:'C:/archived'},
+  ]});
+  const user=userEvent.setup();
+  render(<App api={dashboardFixture()} knowledge={f.api}/>);
+  await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 문서 업데이트'}));
+  const prompt=await screen.findByRole('textbox',{name:'Codex 요청문'});
+  expect(prompt).toHaveAttribute('readonly');
+  expect(prompt).toHaveValue('NAS 경로에 문서 업데이트.\n문서경로: '+folder);
+  expect(screen.getAllByRole('option',{name:/nas\.example/})).toHaveLength(2);
+  await user.selectOptions(screen.getByLabelText('NAS 문서 폴더'),'first');
+  await user.click(screen.getByRole('button',{name:'복사'}));
+  expect(await navigator.clipboard.readText()).toBe('NAS 경로에 문서 업데이트.\n문서경로: '+second);
+  expect(await screen.findByText('요청문을 복사했습니다.')).toBeVisible();
+  expect(execute.mock.calls).toEqual([['get_report_profile',{projectId:'p'}]]);
+});
+
+it('offers project NAS settings when no path is registered for the update request',async()=>{
+  const {api}=knowledgeFixture();
+  const user=userEvent.setup();
+  render(<App api={dashboardFixture()} knowledge={api}/>);
+  await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 문서 업데이트'}));
+  await user.click(await screen.findByRole('button',{name:'문서 연결 설정 열기'}));
+  expect(await screen.findByLabelText('저장 위치')).toHaveValue('nas');
+  expect(screen.getByLabelText('연결 범위')).toHaveValue('p');
 });
