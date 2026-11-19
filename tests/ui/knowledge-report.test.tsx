@@ -33,21 +33,27 @@ function setup(handoverError?:string) {
   return {user,execute,api:f.api};
 }
 
-it('shows handovers first and filters both groups by document date',async()=>{
+it('keeps handovers on the left and project documents on the right under the shared date filter',async()=>{
   const {user}=setup();
   const list=await screen.findByRole('region',{name:'보고에 사용할 문서'});
   const [first,second]=within(list).getAllByRole('heading',{level:3});
   expect(first).toHaveTextContent('핸드오버');
   expect(second).toHaveTextContent('프로젝트 문서');
-  expect(within(list).getAllByRole('checkbox',{name:'HANDOVER_20261116_notes.md'})).toHaveLength(1);
-  expect(within(list).getByRole('checkbox',{name:'기록/2026-11-18.md'})).toBeInTheDocument();
-  list.focus();
-  expect(list).toHaveFocus();
+  const handovers=within(list).getByRole('region',{name:'핸드오버'});
+  const projectDocs=within(list).getByRole('region',{name:'프로젝트 문서'});
+  expect(handovers.compareDocumentPosition(projectDocs)&Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(handovers).getAllByRole('checkbox',{name:'HANDOVER_20261116_notes.md'})).toHaveLength(1);
+  expect(within(projectDocs).getByRole('checkbox',{name:'기록/2026-11-18.md'})).toBeInTheDocument();
+  projectDocs.focus();
+  expect(projectDocs).toHaveFocus();
   await user.selectOptions(screen.getByLabelText('문서 날짜'),'2026-11-17');
   expect(within(list).queryByRole('checkbox',{name:'HANDOVER_20261116_notes.md'})).toBeNull();
   expect(within(list).queryByRole('checkbox',{name:'기록/2026-11-18.md'})).toBeNull();
   expect(within(list).getByRole('checkbox',{name:'2026-11-17.md'})).toBeInTheDocument();
   expect(within(list).getByRole('checkbox',{name:'HANDOVER_20261117_closeout.snapshot.json'})).toBeInTheDocument();
+  await user.selectOptions(screen.getByLabelText('문서 날짜'),'2026-11-18');
+  expect(within(handovers).getByText('표시할 핸드오버가 없습니다.')).toBeVisible();
+  expect(within(projectDocs).getByRole('checkbox',{name:'기록/2026-11-18.md'})).toBeInTheDocument();
 });
 
 it('copies the exact prompt for selected files across dates without starting a job',async()=>{

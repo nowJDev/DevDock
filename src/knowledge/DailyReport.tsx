@@ -175,8 +175,8 @@ export default function DailyReport({api,project,returnFocus,onClose,onSettings}
   },[files]);
   const visibleFiles=useMemo(()=>files?.filter(file=>!dateFilter||file.date===dateFilter)??[],[files,dateFilter]);
   const groups=useMemo(()=>[
-    {title:'핸드오버',dates:byDate(visibleFiles.filter(file=>file.handover),dates)},
-    {title:'프로젝트 문서',dates:byDate(visibleFiles.filter(file=>!file.handover),dates)},
+    {id:'handover',title:'핸드오버',empty:'표시할 핸드오버가 없습니다.',dates:byDate(visibleFiles.filter(file=>file.handover),dates)},
+    {id:'project',title:'프로젝트 문서',empty:'표시할 프로젝트 문서가 없습니다.',dates:byDate(visibleFiles.filter(file=>!file.handover),dates)},
   ],[visibleFiles,dates]);
   const chosen=useMemo(()=>files?.filter(file=>selected.has(file.path))??[],[files,selected]);
   const selectedByDate=useMemo(()=>byDate(chosen,dates),[chosen,dates]);
@@ -296,9 +296,11 @@ export default function DailyReport({api,project,returnFocus,onClose,onSettings}
               {allVisibleSelected?'현재 목록 선택 해제':'현재 목록 전체 선택'}
             </button>
           </div>
-          <div id={listId+'-files'} className="report-document-list" role="region" aria-labelledby={listId} tabIndex={0}>
-            {groups.filter(group=>group.dates.length>0).map(group=><section className="report-document-group" key={group.title}>
-              <h3>{group.title}</h3>
+          <div id={listId+'-files'} className="report-document-list" role="region" aria-labelledby={listId}>
+            {groups.map(group=><section className="report-document-group" key={group.id}
+              aria-labelledby={listId+'-'+group.id} tabIndex={0}>
+              <h3 id={listId+'-'+group.id}>{group.title}</h3>
+              {group.dates.length===0&&<p className="small report-group-empty">{group.empty}</p>}
               {group.dates.map(bucket=><div className="report-document-day" key={bucket.date}>
                 <h4>{bucket.date}</h4>
                 {bucket.files.map(file=><label className="candidate-select" key={file.path} title={file.path}>
