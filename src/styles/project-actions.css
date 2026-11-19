@@ -14,6 +14,11 @@
 }
 .project-actions svg { flex:none; }
 .project-actions+.project-knowledge { border-top:1px solid var(--border); }
+.list-toolbar { flex-wrap:wrap; gap:12px; }
+.project-order-list { margin:0; padding-inline-start:24px; }
+.project-order-list li { padding:6px 0 6px 4px; border-bottom:1px solid var(--border); overflow-wrap:anywhere; }
+.project-order-list li .source-actions { display:inline-flex; vertical-align:middle; margin-inline-start:8px; }
+.project-order-list .icon-button[aria-disabled=true] { opacity:.48; cursor:default; }
 .publish-choices { display:grid; min-width:0; max-height:225px; overflow:auto; }
 .publish-choices label { min-width:0; overflow-wrap:anywhere; }
 .publish-targets {

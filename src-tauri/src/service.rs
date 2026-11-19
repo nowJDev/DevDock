@@ -274,7 +274,13 @@ impl Engine {
                 }
             }
         }
-        if entity == "status" && action == "publish" {
+        if entity == "project" && action == "reorder" {
+            if expected_revision.is_none() {
+                return Err("missing registry revision".into());
+            }
+            let projects = reg["projects"].as_array_mut().ok_or("invalid registry")?;
+            Self::reorder_projects(projects, &value)?;
+        } else if entity == "status" && action == "publish" {
             Self::validate_status(&value)?;
             let project = required(&value, "projectId")?.to_owned();
             if !reg["projects"]
@@ -360,6 +366,38 @@ impl Engine {
         tx.commit().map_err(err)?;
         self.snapshot()?;
         Ok(reg)
+    }
+    fn reorder_projects(projects: &mut [Value], value: &Value) -> R<()> {
+        let requested = value["projectIds"]
+            .as_array()
+            .ok_or("missing project order")?;
+        let mut active = HashMap::new();
+        let mut slots = Vec::new();
+        for (index, project) in projects.iter().enumerate() {
+            if project["archived"] != true {
+                let id = required(project, "id")?;
+                if active.insert(id, index).is_some() {
+                    return Err("duplicate project id".into());
+                }
+                slots.push(index);
+            }
+        }
+        if requested.len() != slots.len() {
+            return Err("project order must contain every active project".into());
+        }
+        let ordered = requested
+            .iter()
+            .map(|id| {
+                id.as_str()
+                    .and_then(|id| active.remove(id))
+                    .map(|index| projects[index].clone())
+                    .ok_or("invalid or duplicate project id in order")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        for (index, project) in slots.into_iter().zip(ordered) {
+            projects[index] = project;
+        }
+        Ok(())
     }
     fn validate_entity(entity: &str, v: &Value) -> R<()> {
         required(v, "id")?;

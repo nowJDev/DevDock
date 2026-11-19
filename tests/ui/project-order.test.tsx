@@ -1,0 +1,75 @@
+// 프로젝트 순서 편집을 저장하면 개요와 차트 선택 목록이 함께 바뀌는지 확인합니다.
+import {render,screen,within} from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import {expect,it,vi} from 'vitest';
+import App from '../../src/App';
+import ProjectOrderDialog from '../../src/components/ProjectOrderDialog';
+import type {Registry} from '../../src/contracts';
+import {dashboardFixture,knowledgeFixture,sampleProjects} from './knowledge-fixture';
+
+it('saves the whole project order despite filtering and keeps the selected chart project',async()=>{
+  const api=dashboardFixture(),knowledge=knowledgeFixture().api;
+  const snapshot=await api.snapshot();
+  const first=snapshot.projects[0],second={...first,id:'second',name:'긴 한글 프로젝트 이름'};
+  const registry:Registry={...await api.registry(),revision:3,projects:[sampleProjects[0],second]};
+  vi.mocked(api.registry).mockResolvedValue(registry);
+  snapshot.projects=[first,second];
+  vi.mocked(api.mutate).mockImplementation(async(_operation,revision)=>{
+    expect(revision).toBe(3);
+    registry.projects=[second,sampleProjects[0]];
+    registry.revision++;
+    snapshot.projects=[second,first];
+    return registry;
+  });
+  const user=userEvent.setup();
+  const {unmount}=render(<App api={api} knowledge={knowledge}/>);
+  expect(await screen.findByLabelText('진행현황 프로젝트')).toHaveValue(first.id);
+  await user.click(screen.getByRole('button',{name:'프로젝트 2'}));
+  await user.type(screen.getByRole('textbox',{name:'프로젝트 검색'}),'샘플');
+  await user.click(screen.getByRole('button',{name:'순서 변경'}));
+  const dialog=screen.getByRole('dialog',{name:'프로젝트 순서 변경'});
+  const move=within(dialog).getByRole('button',{name:second.name+' 위로'});
+  await user.click(move);
+  expect(move).toHaveFocus();
+  expect(await within(dialog).findByRole('status')).toHaveTextContent('1번째');
+  await user.click(within(dialog).getByRole('button',{name:'취소'}));
+  expect(api.mutate).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button',{name:'순서 변경'}));
+  await user.click(screen.getByRole('button',{name:second.name+' 위로'}));
+  await user.click(screen.getByRole('button',{name:'저장'}));
+  await screen.findByText('프로젝트 순서를 저장했습니다.');
+  expect(api.mutate).toHaveBeenCalledWith({entity:'project',action:'reorder',value:{projectIds:[second.id,first.id]}},3);
+  await user.clear(screen.getByRole('textbox',{name:'프로젝트 검색'}));
+  const list=screen.getByRole('region',{name:'프로젝트 목록'});
+  expect(within(list).getAllByRole('button',{name:/상세 열기/})[0]).toHaveAccessibleName(second.name+' 상세 열기');
+  await user.click(screen.getByRole('button',{name:'개요'}));
+  const overview=screen.getByRole('region',{name:'프로젝트 진행상황'});
+  expect(within(overview).getAllByRole('button',{name:/상세 열기/})[0]).toHaveAccessibleName(second.name+' 상세 열기');
+  const chart=screen.getByLabelText('진행현황 프로젝트');
+  expect(within(chart).getAllByRole('option').map(option=>option.textContent)).toEqual([second.name,first.name]);
+  expect(chart).toHaveValue(first.id);
+  unmount();
+  render(<App api={api} knowledge={knowledge}/>);
+  expect(await screen.findByLabelText('진행현황 프로젝트')).toHaveValue(second.id);
+});
+
+it('keeps the draft after a revision conflict and applies the new revision only on reload',async()=>{
+  const api=dashboardFixture();
+  const first=sampleProjects[0],second={...first,id:'second',name:'프로젝트 둘'},third={...first,id:'third',name:'프로젝트 셋'};
+  const base={...await api.registry(),revision:3,projects:[first,second]};
+  vi.mocked(api.mutate).mockRejectedValueOnce(new Error('revision conflict'));
+  vi.mocked(api.registry).mockResolvedValue({...base,revision:4,projects:[first,second,third]});
+  const user=userEvent.setup(),saved=vi.fn(async()=>{});
+  render(<ProjectOrderDialog api={api} registry={base} returnFocus={null} onClose={()=>{}} onSaved={saved}/>);
+  await user.click(screen.getByRole('button',{name:second.name+' 위로'}));
+  await user.click(screen.getByRole('button',{name:'저장'}));
+  expect(await screen.findByRole('alert')).toHaveTextContent('프로젝트 목록이 변경되었습니다.');
+  expect(screen.getAllByRole('listitem')[0]).toHaveTextContent(second.name);
+  expect(screen.getByRole('button',{name:'저장'})).toBeDisabled();
+  await user.click(screen.getByRole('button',{name:'최신 목록 불러오기'}));
+  expect(await screen.findByText(third.name)).toBeVisible();
+  await user.click(screen.getByRole('button',{name:third.name+' 위로'}));
+  await user.click(screen.getByRole('button',{name:'저장'}));
+  expect(api.mutate).toHaveBeenLastCalledWith({entity:'project',action:'reorder',value:{projectIds:[first.id,third.id,second.id]}},4);
+  expect(saved).toHaveBeenCalledOnce();
+});

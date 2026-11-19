@@ -12,6 +12,7 @@ import {ProjectActions,ProjectActionDialog,type ProjectAction} from './knowledge
 import KnowledgeHistory from './knowledge/KnowledgeHistory';
 import './styles/project-actions.css';
 import Modal from './components/Dialog';
+import ProjectOrderDialog from './components/ProjectOrderDialog';
 import {knowledgeApi as defaultKnowledge,type KnowledgeApi} from './knowledge/api';
 import type {ProjectProgressView} from './knowledge/contracts';
 type Page='overview'|'projects'|'monitors'|'settings';
@@ -208,6 +209,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const [settingsFocusRequest,setSettingsFocusRequest]=useState<{field:TimeField}>();
  const timeInputs=useRef<Partial<Record<TimeField,HTMLInputElement|null>>>({});
  const [projectAction,setProjectAction]=useState<ProjectAction|null>(null);
+ const [orderEditor,setOrderEditor]=useState<{registry:Registry;opener:HTMLElement}>();
  const [chartRefresh,setChartRefresh]=useState(0);
  const [days,setDays]=useState<7|30>(7);
  const [dailyProjectId,setDailyProjectId]=useState<string>();
@@ -420,7 +422,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   </section>
  </>}
  {page==='projects'&&snapshot&&<>
-  <div className="list-toolbar"><div className="search"><Search size={16}/><input ref={projectSearch} aria-label="프로젝트 검색" placeholder="프로젝트 검색" value={filter} onChange={e=>setFilter(e.target.value)}/></div><span className="small">총 {projects.length}개 프로젝트</span></div>
+  <div className="list-toolbar"><div className="search"><Search size={16}/><input ref={projectSearch} aria-label="프로젝트 검색" placeholder="프로젝트 검색" value={filter} onChange={e=>setFilter(e.target.value)}/></div><div className="source-actions"><span className="small">총 {projects.length}개 프로젝트</span><button type="button" className="subtle-button" disabled={!registry||activeProjects.length<2} onClick={e=>{if(registry)setOrderEditor({registry,opener:e.currentTarget});}}>순서 변경</button></div></div>
   <section className="panel" aria-labelledby="projects-title"><h2 className="sr-only" id="projects-title">프로젝트 목록</h2><ProgressRows projects={projects} onAction={setProjectAction} onSelect={openProject} selection={{id:selected?.id,rowRef:selectedRow}}/></section>
   {selected&&<section className="panel detail" id="project-detail" aria-labelledby="project-detail-title">
    <div className="section-heading">
@@ -498,6 +500,8 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  <footer className="main-footer"><span><ShieldCheck size={13}/> 관측한 사실과 검증 근거를 기준으로 표시합니다.</span><span>로컬 저장 · {Intl.DateTimeFormat().resolvedOptions().timeZone||'시스템 로컬 시간'}</span></footer></main></div>
  {form&&<Modal title={editing?(form==='project'?'프로젝트 수정':'모니터 수정'):(form==='project'?'프로젝트 연결':'모니터링 항목 추가')} returnFocus={mutationTrigger.current} onClose={()=>setForm(null)}><form onSubmit={submitForm}>{error&&<p className="alert error">{error}</p>}<label className="field">이름<input name="name" defaultValue={editing?.name??''} required autoFocus placeholder={form==='project'?'프로젝트 이름':'모니터링 항목 이름'}/></label>{form==='project'?<><label className="field">프로젝트 폴더<input name="root" defaultValue={editing&&'root' in editing?editing.root:''} required placeholder="프로젝트의 전체 경로"/></label><label className="field">체크리스트 파일<input name="checklistPath" defaultValue={editing&&'checklistPath' in editing?editing.checklistPath:''} placeholder="선택 사항 · Markdown 파일 경로"/></label></>:<><label className="field">종류<select name="kind" value={monitorKind} onChange={e=>setMonitorKind(e.target.value)}><option value="checklist">체크리스트</option><option value="structuredStatus">구조화 상태</option><option value="daemon">데몬</option></select></label><label className="field">{monitorKind==='daemon'?<>데몬 대상<select name="source" defaultValue={editing&&'source' in editing?editing.source:'A'}><option value="A">A</option><option value="B">B</option></select></>:<>소스 경로<input name="source" defaultValue={editing&&'source' in editing?editing.source:''} required placeholder="파일 경로"/></>}</label><label className="field">프로젝트<select name="projectId" required={monitorKind!=='daemon'} defaultValue={editing&&'projectId' in editing?editing.projectId??'':''}><option value="">프로젝트 선택</option>{activeProjects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label></>}<div className="modal-actions"><button type="button" className="subtle-button" onClick={()=>setForm(null)}>취소</button><button className="primary-button" disabled={busy} type="submit">{editing?'저장':'연결'}</button></div></form></Modal>}
  {remove&&<Modal title={remove.entity==='project'?'프로젝트 제거':'모니터링 항목 제거'} returnFocus={mutationTrigger.current} onClose={()=>setRemove(null)}>{error&&<p className="alert error">{error}</p>}<p className="modal-copy">{remove.item.name} 항목을 목록에서 제거합니다. 원본 파일과 프로젝트는 보존합니다.</p><div className="modal-actions"><button className="subtle-button" autoFocus onClick={()=>setRemove(null)}>취소</button><button className="danger-button" disabled={busy} onClick={()=>void perform(()=>api.mutate({entity:remove.entity,action:'remove',id:remove.item.id},baseRevision),'항목을 제거했습니다.').then(ok=>{if(ok)setRemove(null);})}>{remove.entity==='project'?'목록에서 제거':'항목 제거'}</button></div></Modal>}
+ {orderEditor&&<ProjectOrderDialog api={api} registry={orderEditor.registry} returnFocus={orderEditor.opener} onClose={()=>setOrderEditor(undefined)}
+  onSaved={async()=>{await load(true);setNotice('프로젝트 순서를 저장했습니다.');setOrderEditor(undefined);}}/>}
  {projectAction&&<ProjectActionDialog key={projectAction.project.id+projectAction.action} api={knowledge} value={projectAction}
   onClose={()=>setProjectAction(null)}
   onSettings={request=>{setProjectAction(null);setPage('settings');setDocumentsOpen(true);setDocumentRequest(request);}}
