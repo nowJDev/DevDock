@@ -207,6 +207,7 @@ fn local(git: &Path, root: &Path, deadline: Instant) -> Option<Value> {
 }
 
 struct RemoteTarget {
+    display: String,
     name: String,
     reference: String,
     identity: String,
@@ -246,6 +247,7 @@ fn upstream_target(
     branch: &str,
     deadline: Instant,
 ) -> Result<Option<RemoteTarget>, ()> {
+    let branch_ref = format!("refs/heads/{branch}");
     let (ok, refs) = output(
         git,
         root,
@@ -253,26 +255,36 @@ fn upstream_target(
         &[
             "for-each-ref",
             "--count=1",
-            "--format=%(upstream:remotename)%00%(upstream:remoteref)",
+            "--format=%(refname)%00%(upstream:short)%00%(upstream:remotename)%00%(upstream:remoteref)",
             "--",
-            &format!("refs/heads/{branch}"),
+            &branch_ref,
         ],
         deadline,
     )
     .map_err(|_| ())?;
-    let (remote, reference) = std::str::from_utf8(&refs)
-        .map_err(|_| ())?
-        .trim_end()
-        .split_once('\0')
-        .ok_or(())?;
     if !ok {
         return Err(());
     }
-    if remote.is_empty() || remote == "." || !reference.starts_with("refs/heads/") {
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let fields = std::str::from_utf8(&refs).map_err(|_| ())?.trim_end();
+    let (found_branch, fields) = fields.split_once('\0').ok_or(())?;
+    if found_branch != branch_ref {
+        return Ok(None);
+    }
+    let (display, rest) = fields.split_once('\0').ok_or(())?;
+    let (remote, reference) = rest.split_once('\0').ok_or(())?;
+    if display.is_empty()
+        || remote.is_empty()
+        || remote == "."
+        || !reference.starts_with("refs/heads/")
+    {
         return Ok(None);
     }
     let identity = target_identity(git, root, remote, reference, deadline).ok_or(())?;
     Ok(Some(RemoteTarget {
+        display: display.to_owned(),
         name: remote.to_owned(),
         reference: reference.to_owned(),
         identity,
@@ -331,15 +343,22 @@ pub(crate) fn inspect(root: &Path, remote: bool) -> Value {
     let Some(mut result) = local(&git, &root, deadline) else {
         return unavailable(CHECK_FAILED);
     };
+    let use_main = result["upstream"].is_null() && result["branch"].as_str() != Some("main");
     let target = match (result["branch"].as_str(), result["upstream"].as_str()) {
         (Some(branch), Some(_)) => upstream_target(&git, &root, branch, deadline),
+        _ if use_main => upstream_target(&git, &root, "main", deadline),
         _ => Ok(None),
     };
     if let Ok(Some(target)) = &target {
         result["upstreamIdentity"] = json!(target.identity);
+        if use_main {
+            result["remoteBase"] = json!(target.display);
+        }
     }
     if remote {
-        let reference = &result["upstream"];
+        let reference = result["upstream"]
+            .as_str()
+            .or_else(|| result["remoteBase"].as_str());
         let head = match target {
             Ok(Some(target)) => remote_head(&git, &root, &target).map(Some).ok_or(()),
             Ok(None) => Ok(None),
@@ -535,6 +554,54 @@ mod tests {
         assert_eq!(checked["remote"]["state"], "unconfigured");
         let config = fs::read_to_string(local.path().join(".git/config")).unwrap();
         assert!(!config.contains("helper-ran = yes"));
+    }
+
+    #[test]
+    fn compares_a_local_work_branch_with_mains_configured_remote() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        git(local.path(), &["init", "-b", "main"]);
+        git(remote.path(), &["init", "--bare"]);
+        let remote_head = commit(local.path(), "integration baseline");
+        git(
+            local.path(),
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git(local.path(), &["push", "--set-upstream", "origin", "main"]);
+        git(local.path(), &["switch", "-c", "feature/local-work"]);
+        let feature_head = commit(local.path(), "work in progress");
+
+        let local_only = super::inspect(local.path(), false);
+        let refreshed = super::inspect(local.path(), true);
+        assert_eq!(local_only["branch"], "feature/local-work");
+        assert_eq!(local_only["head"], feature_head);
+        assert!(local_only.get("upstream").is_none());
+        assert_eq!(local_only["remoteBase"], "origin/main");
+        assert!(local_only.get("remote").is_none());
+        assert_eq!(refreshed["remote"]["state"], "ok");
+        assert_eq!(refreshed["remote"]["ref"], "origin/main");
+        assert_eq!(refreshed["remote"]["head"], remote_head);
+        assert_eq!(
+            refreshed["upstreamIdentity"],
+            local_only["upstreamIdentity"]
+        );
+        assert_eq!(
+            git(
+                local.path(),
+                &[
+                    "for-each-ref",
+                    "--format=%(upstream:short)",
+                    "refs/heads/feature/local-work"
+                ]
+            ),
+            ""
+        );
+
+        git(local.path(), &["branch", "-m", "main", "integration"]);
+        git(local.path(), &["branch", "-m", "integration", "main/old"]);
+        let no_main = super::inspect(local.path(), true);
+        assert!(no_main.get("remoteBase").is_none());
+        assert_eq!(no_main["remote"]["state"], "unconfigured");
     }
 
     #[test]

@@ -403,7 +403,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
      if(latest&&!latest.projects.some(p=>!p.archived&&p.id===project.id&&p.root===project.root))continue;
      const old=previous.get(project.id);
      const sameRemote=old?.root===project.root&&(result.state==='unavailable'||
-      (result.upstream===old.lastSuccess?.remote.ref&&result.upstreamIdentity===old.lastSuccess?.identity));
+      ((result.upstream??result.remoteBase)===old.lastSuccess?.remote.ref&&result.upstreamIdentity===old.lastSuccess?.identity));
      const lastSuccess=result.remote?.state==='ok'?{remote:result.remote,identity:result.upstreamIdentity}:sameRemote?old?.lastSuccess:undefined;
      next.set(project.id,{root:project.root,result,lastSuccess});
     }

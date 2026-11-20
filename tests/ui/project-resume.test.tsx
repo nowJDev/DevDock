@@ -104,3 +104,49 @@ it('keeps the last confirmed remote result and allows handover selection after a
  expect(changed.value).toContain('원격 미확인');
  expect(changed.value).not.toContain('last-confirmed');
 });
+
+
+it('uses the remote baseline without hiding the local feature branch and keeps its last successful result',async()=>{
+ const api=dashboardFixture();
+ let fail=false;
+ let upstreamIdentity='baseline';
+ const checkProjectGit=vi.fn(async(_id:string,remote:boolean)=>({
+  state:'ready' as const,branch:'feature/working',head:'feature-local',dirty:true,
+  remoteBase:'origin/main',upstreamIdentity,checkedAt,
+  remote:remote?{state:fail?'failed' as const:'ok' as const,ref:'origin/main',head:fail?undefined:'baseline-head',checkedAt}:undefined,
+ }));
+ const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string)=>{
+  if(command==='refresh_project_sources')return {sources:[]} as T;
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  return {handovers:[],ledgers:[],issues:[]} as T;
+ }});
+ const user=userEvent.setup();
+ render(<App api={{...api,checkProjectGit}} knowledge={knowledge}/>);
+ await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 이어서 작업'}));
+ const unchecked=await screen.findByRole<HTMLTextAreaElement>('textbox',{name:'Codex 요청문'});
+ expect(unchecked.value).toContain('원격 미확인. 원격 기준 브랜치 origin/main');
+ await user.keyboard('{Escape}');
+
+ await user.click(screen.getByRole('button',{name:'지금 확인'}));
+ await screen.findByRole('region',{name:'새로고침 결과'});
+ await user.click(screen.getByRole('button',{name:'샘플 프로젝트 이어서 작업'}));
+ const initial=await screen.findByRole<HTMLTextAreaElement>('textbox',{name:'Codex 요청문'});
+ expect(initial.value).toContain('feature/working · HEAD feature-local');
+ expect(initial.value).toContain('원격 기준 Git: origin/main baseline-head');
+ await user.keyboard('{Escape}');
+
+ fail=true;
+ await user.click(screen.getByRole('button',{name:'지금 확인'}));
+ await waitFor(()=>expect(screen.getByRole('region',{name:'새로고침 결과'})).toHaveTextContent('원격 Git 확인 실패'));
+ await user.click(screen.getByRole('button',{name:'샘플 프로젝트 이어서 작업'}));
+ const failed=await screen.findByRole<HTMLTextAreaElement>('textbox',{name:'Codex 요청문'});
+ expect(failed.value).toContain('원격 확인 실패');
+ expect(failed.value).toContain('baseline-head');
+ await user.keyboard('{Escape}');
+
+ upstreamIdentity='new-remote';
+ await user.click(screen.getByRole('button',{name:'샘플 프로젝트 이어서 작업'}));
+ const changed=await screen.findByRole<HTMLTextAreaElement>('textbox',{name:'Codex 요청문'});
+ expect(changed.value).toContain('원격 미확인');
+ expect(changed.value).not.toContain('baseline-head');
+});

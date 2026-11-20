@@ -16,17 +16,22 @@ const emptyDocuments:ResumeDocuments={handovers:[],ledgers:[],issues:[]};
 
 function remoteLines(git:ProjectGitState|undefined,refresh:GitRefreshRecord|undefined){
  const attempt=refresh?.result.remote;
- const current=(remote:RemoteGitState|undefined,identity?:string)=>remote&&git?.state==='ready'&&git.upstream===remote.ref&&git.upstreamIdentity===identity;
+ const reference=git?.upstream??git?.remoteBase;
+ const baseline=!git?.upstream&&git?.remoteBase;
+ const label=baseline?'원격 기준 Git':'원격 Git';
+ const current=(remote:RemoteGitState|undefined,identity?:string)=>remote&&git?.state==='ready'&&reference===remote.ref&&git.upstreamIdentity===identity;
  const remote=current(attempt,refresh?.result.upstreamIdentity)?attempt:undefined;
  const last=refresh?.lastSuccess;
  const history=last&&(current(last.remote,last.identity)||git?.state!=='ready')
   ?[`마지막 원격 확인: ${last.remote.ref} ${last.remote.head} (${last.remote.checkedAt})`]:[];
- if(remote?.state==='ok')return [`원격 Git: ${remote.ref} ${remote.head} (${remote.checkedAt} 확인)`];
- if(remote?.state==='unconfigured'||(git?.state==='ready'&&!git.upstream))return ['원격 Git: 추적 브랜치 미설정'];
+ if(remote?.state==='ok')return [`${label}: ${remote.ref} ${remote.head} (${remote.checkedAt} 확인)`];
+ if(remote?.state==='unconfigured'||(git?.state==='ready'&&!reference))return ['원격 Git: 추적 브랜치 미설정'];
  if(remote?.state==='failed'||refresh?.result.state==='unavailable'){
-  return [`원격 확인 실패 (${remote?.checkedAt??refresh?.result.checkedAt})`,...history];
+  const target=baseline?`${label}: ${baseline} · `:'';
+  return [`원격 확인 실패 (${target}${remote?.checkedAt??refresh?.result.checkedAt})`,...history];
  }
- return ['원격 미확인. 현재 원격 브랜치를 다시 확인해줘.',...history];
+ const retry=baseline?`원격 미확인. 원격 기준 브랜치 ${baseline}의 커밋을 확인해줘.`:'원격 미확인. 현재 원격 브랜치를 다시 확인해줘.';
+ return [retry,...history];
 }
 
 export default function ProjectResume({api,value,checkGit,refresh,onClose}:{
