@@ -32,6 +32,10 @@ export interface RefreshSourceResult {
   reason?: string;
   name?: string;
 }
+export interface ProgressSyncResult {
+  projects: { projectId: string; updatedTasks: number; appliedDocuments: number; error?: string | null }[];
+  historyError?: string | null;
+}
 export type CandidateKind = 'workEntry' | 'historicalSnapshot' | 'currentTaskUpdate' | 'basisDefinition' | 'projectLink';
 export interface ImportCandidate { candidateId: string; fingerprint: string; kind: CandidateKind; workDate?: string; authoredDate?: string; effectiveDate?: string; sourceSpans: SourceSpan[]; proposedChanges: Json; applied?:boolean; reviewState: 'pending' | 'accepted' | 'rejected' | 'conflict' }
 export interface ImportPreview { jobId: string; projectId: string; basisId?: string; basisVersion?:number|null; expectedProjectRevision: number; inputVersionIds: string[]; candidates: ImportCandidate[]; conflicts: string[] }

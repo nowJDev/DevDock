@@ -132,7 +132,7 @@ pub(crate) fn load_basis_version(
     basis["tasks"] = json!(tasks);
     Ok(basis)
 }
-fn verified(task: &Value) -> bool {
+pub(super) fn verified(task: &Value) -> bool {
     task["state"] == "reportedComplete"
         && (task["verificationEvidence"].as_array().is_some_and(|evidence| {
             evidence.iter().any(|proof| {

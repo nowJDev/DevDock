@@ -127,6 +127,10 @@ enum Command {
         #[serde(default)]
         project_ids: Vec<String>,
     },
+    SyncProjectProgress {
+        project_id: Option<String>,
+        successful_source_ids: Vec<String>,
+    },
     AcknowledgeRefreshDocuments {
         project_id: String,
         version_ids: Vec<String>,
@@ -386,6 +390,10 @@ impl KnowledgeService {
             Command::ProjectRefreshChanges { project_ids } => {
                 self.project_refresh_changes(&project_ids)
             }
+            Command::SyncProjectProgress {
+                project_id,
+                successful_source_ids,
+            } => self.sync_project_progress(project_id.as_deref(), &successful_source_ids),
             Command::AcknowledgeRefreshDocuments {
                 project_id,
                 version_ids,
