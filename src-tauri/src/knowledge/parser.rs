@@ -127,7 +127,7 @@ fn is_feature_id(id: &str) -> bool {
     prefix > 0 && prefix < id.len() && id[prefix..].bytes().all(|b| b.is_ascii_digit())
 }
 
-fn feature_cells(line: &str) -> Option<Vec<&str>> {
+fn table_cells(line: &str) -> Option<Vec<&str>> {
     let body = line.strip_prefix('|')?;
     Some(
         body.strip_suffix('|')
@@ -141,6 +141,100 @@ fn feature_cells(line: &str) -> Option<Vec<&str>> {
 fn table_divider(cell: &str) -> bool {
     let dashes = cell.trim_matches(':');
     !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
+}
+
+#[derive(Clone, Copy)]
+enum ProgressTable {
+    Phases,
+    Acceptance,
+}
+
+impl ProgressTable {
+    fn header(self) -> [&'static str; 5] {
+        match self {
+            Self::Phases => [
+                "단계",
+                "상태",
+                "설계 작업",
+                "현재 판단",
+                "완료에 필요한 다음 증거",
+            ],
+            Self::Acceptance => [
+                "ID.",
+                "확인 대상.",
+                "담당 주·게이트.",
+                "상태.",
+                "실행 조합·증거·결함.",
+            ],
+        }
+    }
+
+    fn task(self, cells: &[&str], version: &str, hash: &str, line: usize) -> Option<Value> {
+        if cells.len() != self.header().len() || cells.iter().any(|cell| cell.is_empty()) {
+            return None;
+        }
+        let (id, title, status) = match self {
+            Self::Phases => {
+                let number = cells[0].strip_prefix("Phase ")?;
+                if number.is_empty()
+                    || !number.bytes().all(|b| b.is_ascii_digit())
+                    || (number.starts_with('0') && number != "0")
+                {
+                    return None;
+                }
+                (cells[0], cells[2], cells[1])
+            }
+            Self::Acceptance => {
+                let id = cells[0].strip_suffix('.').unwrap_or(cells[0]);
+                let number = id.strip_prefix("UAT-")?;
+                if number.len() != 2 || !number.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                (id, cells[1], cells[3])
+            }
+        };
+        let (mark, detail) = if let Some(code) = status.strip_prefix('`') {
+            code.split_once('`')?
+        } else {
+            status.split_at(status.find(']')? + 1)
+        };
+        if !detail.is_empty() && !detail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let state = match mark {
+            "[x]" | "[X]" => "reportedComplete",
+            "[ ]" => "pending",
+            "[-]" | "[>]" => "inProgress",
+            "[?]" | "[!]" => "blocked",
+            _ => return None,
+        };
+        Some(json!({"taskId":id,"title":title,"revision":1,"state":state,
+            "sourceSpan":span(version,hash,json!({"lines":{"start":line,"end":line}}))}))
+    }
+
+    fn read<'a>(
+        self,
+        lines: &mut std::iter::Peekable<impl Iterator<Item = (usize, &'a str)>>,
+        version: &str,
+        hash: &str,
+    ) -> Option<Vec<Value>> {
+        let (_, divider) = lines.next_if(|(_, raw)| raw.trim_start().starts_with('|'))?;
+        let divider = table_cells(divider.trim())?;
+        if divider.len() != self.header().len() || !divider.into_iter().all(table_divider) {
+            return None;
+        }
+        let mut tasks = Vec::new();
+        let mut ids = HashSet::new();
+        while let Some((index, raw)) = lines.next_if(|(_, raw)| raw.trim_start().starts_with('|')) {
+            let cells = table_cells(raw.trim())?;
+            let task = self.task(&cells, version, hash, index + 1)?;
+            if !ids.insert(cells[0].trim_end_matches('.')) {
+                return None;
+            }
+            tasks.push(task);
+        }
+        (!tasks.is_empty()).then_some(tasks)
+    }
 }
 
 pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Result<Vec<Value>> {
@@ -184,7 +278,11 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
     let mut features = vec![];
     let mut feature_table = None;
     let mut parents: Vec<(usize, String)> = Vec::new();
-    for (i, raw) in text.lines().enumerate() {
+    let mut section = None;
+    let mut official_development = None;
+    let mut official_acceptance = None;
+    let mut lines = text.lines().enumerate().peekable();
+    while let Some((i, raw)) = lines.next() {
         let line = raw.trim();
         if line.starts_with("```") || line.starts_with("~~~") {
             fenced = !fenced;
@@ -193,7 +291,22 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
         if fenced {
             continue;
         }
-        if let Some(cells) = feature_cells(line) {
+        if let Some(cells) = table_cells(line) {
+            if let Some(table) = section.filter(|table: &ProgressTable| cells == table.header()) {
+                let rows = table.read(&mut lines, version, hash);
+                let basis = match table {
+                    ProgressTable::Phases => &mut official_development,
+                    ProgressTable::Acceptance => &mut official_acceptance,
+                };
+                // 잘못되거나 중복된 표의 일부 행으로 진행률을 만들지 않는다.
+                *basis = Some(if basis.is_some() {
+                    Vec::new()
+                } else {
+                    rows.unwrap_or_default()
+                });
+                feature_table = None;
+                continue;
+            }
             if cells.starts_with(&["ID", "기능", "코드", "수락", "주차"]) {
                 feature_table = Some((cells.len(), true));
                 continue;
@@ -227,6 +340,11 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
         }
         if line.starts_with('#') {
             parents.clear();
+            section = match line.trim_end_matches('.') {
+                "## 전체 진행도" => Some(ProgressTable::Phases),
+                "## UAT 실행 추적" => Some(ProgressTable::Acceptance),
+                _ => None,
+            };
             if let Some(d) = dates(line) {
                 work = Some(d)
             }
@@ -304,8 +422,16 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
             .is_some_and(|id| id.to_ascii_uppercase().starts_with("UAT-"))
     });
     let groups = [
-        ("development", "개발", development),
-        ("acceptance", "실기 수락", acceptance),
+        (
+            "development",
+            "개발",
+            official_development.unwrap_or(development),
+        ),
+        (
+            "acceptance",
+            "실기 수락",
+            official_acceptance.unwrap_or(acceptance),
+        ),
         ("feature", "기능", features),
     ];
     let mixed = groups
