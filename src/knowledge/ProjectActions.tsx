@@ -1,6 +1,6 @@
 // 프로젝트마다 보고, NAS 탐색기와 문서 업데이트를 독립적으로 연다.
-import {useEffect,useRef,useState} from 'react';
-import {ClipboardList,Copy,FolderOpen,FilePenLine} from 'lucide-react';
+import {useEffect,useState} from 'react';
+import {ClipboardList,FolderOpen,FilePenLine,Play} from 'lucide-react';
 import Dialog from '../components/Dialog';
 import type {Project} from '../contracts';
 import type {KnowledgeApi} from './api';
@@ -8,11 +8,13 @@ import type {DocumentSource,ReportProfile} from './contracts';
 import type {DocumentSettingsRequest} from './DocumentSettings';
 import DailyReport from './DailyReport';
 import PublishReview from './PublishReview';
+import RequestPreview from './RequestPreview';
 
-export type Action = 'report'|'open'|'publish';
+export type Action = 'report'|'resume'|'open'|'publish';
 export type ProjectAction = {action:Action;project:Pick<Project,'id'|'name'|'root'>;opener:HTMLElement};
 const actions = [
   {action:'report',icon:ClipboardList,label:'일일보고'},
+  {action:'resume',icon:Play,label:'이어서 작업'},
   {action:'open',icon:FolderOpen,label:'NAS 문서 열기'},
   {action:'publish',icon:FilePenLine,label:'문서 업데이트'},
 ] as const;
@@ -27,7 +29,7 @@ export function ProjectActions({project,onAction}:{
   </div>;
 }
 export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSettings}:{
-  api:KnowledgeApi;value:ProjectAction;onClose:()=>void;onSettings:(request:DocumentSettingsRequest)=>void;
+  api:KnowledgeApi;value:ProjectAction&{action:Exclude<Action,'resume'>};onClose:()=>void;onSettings:(request:DocumentSettingsRequest)=>void;
   onProgressSettings?:(projectId:string)=>void;
 }){
   const {action,project,opener}=value;
@@ -36,8 +38,6 @@ export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSett
   const [sourceId,setSourceId]=useState(''),[shortcut,setShortcut]=useState('root');
   const [busy,setBusy]=useState(false),[error,setError]=useState('');
   const [showPublish,setShowPublish]=useState(false);
-  const [clipboard,setClipboard]=useState<{prompt:string;ok:boolean}>();
-  const promptField=useRef<HTMLTextAreaElement>(null);
   useEffect(()=>{
     if(action==='report')return;
     let active=true;
@@ -56,16 +56,6 @@ export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSett
     '프로젝트 경로: '+project.root,
     '문서경로: '+folder.root,
   ].join('\n'):'';
-  async function copyPrompt(){
-    try{
-      await navigator.clipboard.writeText(prompt);
-      setClipboard({prompt,ok:true});
-    }catch{
-      promptField.current?.focus();
-      promptField.current?.select();
-      setClipboard({prompt,ok:false});
-    }
-  }
   if(action==='report')return <DailyReport api={api} project={project} returnFocus={opener} onClose={onClose} onSettings={openSettings}/>;
   if(action==='publish'&&showPublish&&sources?.length)return <PublishReview api={api} project={project} sources={sources}
     opener={opener} defaultSourceId={sourceId} onClose={onClose} onSettings={openSettings}
@@ -78,16 +68,12 @@ export function ProjectActionDialog({api,value,onClose,onSettings,onProgressSett
       <div className="modal-actions"><button className="primary-button" onClick={()=>openSettings()}>문서 연결 설정 열기</button></div>
     </>}
     {action==='publish'&&folder&&<section className="report-prompt">
-      {sources&&sources.length>1&&<label className="field">NAS 문서 폴더<select value={sourceId} onChange={e=>{setSourceId(e.target.value);setClipboard(undefined);}}>
+      {sources&&sources.length>1&&<label className="field">NAS 문서 폴더<select value={sourceId} onChange={e=>setSourceId(e.target.value)}>
         {sources.map(source=><option key={source.sourceId} value={source.sourceId}>{source.root}</option>)}
       </select></label>}
-      <label className="field">Codex 요청문<textarea ref={promptField} value={prompt} readOnly rows={5}/></label>
-      {clipboard?.prompt===prompt&&!clipboard.ok&&<p role="alert" className="alert error">자동 복사에 실패했습니다. 선택한 요청문을 Ctrl+C로 복사해 주세요.</p>}
-      <div className="modal-actions">
+      <RequestPreview prompt={prompt} rows={5} actions={
         <button type="button" className="text-button" onClick={()=>setShowPublish(true)}>NAS 게시·복구 관리</button>
-        {clipboard?.prompt===prompt&&clipboard.ok&&<span className="small" role="status">요청문을 복사했습니다.</span>}
-        <button type="button" className="primary-button" onClick={()=>void copyPrompt()}><Copy size={15} aria-hidden="true"/>복사</button>
-      </div>
+      }/>
     </section>}
     {action==='open'&&!!sources?.length&&<form onSubmit={e=>{
       e.preventDefault();setBusy(true);setError('');

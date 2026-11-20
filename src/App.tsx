@@ -1,7 +1,7 @@
 // 데몬·프로젝트·차트·근태를 구분한 모던 다크 대시보드를 제공합니다.
 import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref,type ReactNode} from 'react';
 import {ArrowUpRight,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
-import type {Api,AttendanceRun,Daemon,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History} from './contracts';
+import type {Api,AttendanceRun,Daemon,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History,GitRefreshRecord,ProjectGitState} from './contracts';
 import {api as defaultApi} from './api';
 import DailyProgressChart from './components/charts/DailyProgressChart';
 import {progressMetrics} from './components/charts/progressMetrics';
@@ -9,6 +9,7 @@ import ProgressChart from './components/charts/ProgressChart';
 import DocumentSettings,{type DocumentSettingsRequest} from './knowledge/DocumentSettings';
 import ProjectKnowledge from './knowledge/ProjectKnowledge';
 import {ProjectActions,ProjectActionDialog,type ProjectAction} from './knowledge/ProjectActions';
+import ProjectResume from './knowledge/ProjectResume';
 import KnowledgeHistory from './knowledge/KnowledgeHistory';
 import './styles/project-actions.css';
 import Modal from './components/Dialog';
@@ -213,6 +214,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const [settingsFocusRequest,setSettingsFocusRequest]=useState<{field:TimeField}>();
  const timeInputs=useRef<Partial<Record<TimeField,HTMLInputElement|null>>>({});
  const [projectAction,setProjectAction]=useState<ProjectAction|null>(null);
+ const [gitRefresh,setGitRefresh]=useState(()=>new Map<string,GitRefreshRecord>());
  const [orderEditor,setOrderEditor]=useState<{registry:Registry;opener:HTMLElement}>();
  const [chartRefresh,setChartRefresh]=useState(0);
  const [refreshPhase,setRefreshPhase]=useState('');
@@ -356,6 +358,12 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   const previous=new Map((snapshot?.projects??[]).map(p=>[p.id,progressCounts(p)]));
   setRefreshPhase(projectId?'갱신 중 · 프로젝트 자료를 다시 확인하고 있습니다.':'갱신 중 · 데몬과 프로젝트 자료를 확인하고 있습니다.');
   try{
+   const checkGit=api.checkProjectGit;
+   const git=checkGit?(snapshot?Promise.resolve(snapshot.projects):api.registry().then(current=>current.projects))
+    .then(projects=>Promise.all(projects.filter(p=>!p.archived&&(!projectId||p.id===projectId)).map(async project=>{
+     const result=await checkGit(project.id,true).catch(():ProjectGitState=>({state:'unavailable',checkedAt:new Date().toISOString()}));
+     return {project,result};
+    })),()=>[]):Promise.resolve([]);
    const daemon=(projectId?Promise.resolve(undefined):api.refresh()).then(value=>{
     if(!projectId&&generation===loadGeneration.current){
      const delayed=value&&typeof value==='object'&&'pollState' in value&&value.pollState==='delayed';
@@ -381,12 +389,26 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    }
    if(generation!==loadGeneration.current)return;
    setRefreshPhase('갱신 중 · 프로젝트 결과를 불러오고 있습니다.');
-   const [latest,changesResult]=await Promise.all([
+   const [latest,changesResult,gitResults]=await Promise.all([
     load(true),
     knowledge.execute<{projects:ProjectRefreshReview[]}>('project_refresh_changes',{projectIds:projectId?[projectId]:[]})
      .then(value=>({value}),error=>({error})),
+    git,
    ]);
    if(generation!==loadGeneration.current)return;
+   const gitById=new Map(gitResults.map(({project,result})=>[project.id,result]));
+   if(gitResults.length)setGitRefresh(previous=>{
+    const next=new Map(previous);
+    for(const {project,result} of gitResults){
+     if(latest&&!latest.projects.some(p=>!p.archived&&p.id===project.id&&p.root===project.root))continue;
+     const old=previous.get(project.id);
+     const sameRemote=old?.root===project.root&&(result.state==='unavailable'||
+      (result.upstream===old.lastSuccess?.remote.ref&&result.upstreamIdentity===old.lastSuccess?.identity));
+     const lastSuccess=result.remote?.state==='ok'?{remote:result.remote,identity:result.upstreamIdentity}:sameRemote?old?.lastSuccess:undefined;
+     next.set(project.id,{root:project.root,result,lastSuccess});
+    }
+    return next;
+   });
    const issues:string[]=[];
    if(daemonResult.status==='rejected')issues.push('데몬 상태를 다시 확인하지 못했습니다. '+errorMessage(daemonResult.reason));
    else if(daemonResult.value&&typeof daemonResult.value==='object'&&'pollState' in daemonResult.value&&daemonResult.value.pollState==='delayed')
@@ -407,10 +429,12 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
      const documentIssues=sourceResult.status==='rejected'?['문서 폴더를 확인하지 못했습니다.']:[];
      const prior=previous.get(p.id);
      const synced=progressSync?.projects.find(result=>result.projectId===p.id);
+     const gitStatus=gitById.get(p.id);
      return {projectId:p.id,name:p.name,review:reviews.find(r=>r.projectId===p.id),
       updated:Boolean(latest&&prior&&progressCounts(p)!==prior),
       updatedTasks:synced?.updatedTasks,appliedDocuments:synced?.appliedDocuments,
       syncIssue:synced?.error?'진행률 자동 반영 실패. '+synced.error:undefined,
+      gitState:gitStatus?.state==='unavailable'?'unavailable' as const:gitStatus?.remote?.state,
       issues:[...new Set([...snapshotIssues,...documentIssues,...failures.map(sourceIssue)])],
       delayed:!snapshotIssues.length&&!documentIssues.length&&failures.length>0&&failures.every(s=>s.state==='delayed')};
     });
@@ -444,7 +468,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  }
  function projectRefreshActions(projectId:string){
   const result=refreshResult?.projects.find(p=>p.projectId===projectId);
-  return result&&(result.review?.documents.length||result.issues.length||result.syncIssue)?<div className="project-actions"><RefreshActions result={result} disabled={Boolean(refreshPhase)||busy} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)}/></div>:null;
+  return result&&(result.review?.documents.length||result.issues.length||result.syncIssue||result.gitState==='failed')?<div className="project-actions"><RefreshActions result={result} disabled={Boolean(refreshPhase)||busy} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)}/></div>:null;
  }
  const projects=useMemo(()=>snapshot?.projects.filter(p=>!p.archived&&p.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()))??[],[snapshot,filter]);
  const activeProjects=snapshot?.projects.filter(p=>!p.archived)??[];const monitors=registry?.monitors.filter(m=>!m.archived)??[];
@@ -456,6 +480,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const title=pages.find(p=>p.id===page)?.label??'개요';
  const progressHistory=useMemo(()=>projectHistory?.filter(p=>p.projectId===selected?.id).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))??[],[projectHistory,selected?.id]);
  const latestProgress=progressHistory.at(-1);
+ const actionGit=projectAction&&gitRefresh.get(projectAction.project.id);
  async function submitForm(e:FormEvent<HTMLFormElement>){e.preventDefault();const data=new FormData(e.currentTarget);const id=editing?.id??crypto.randomUUID();const project=form==='project';const value=project?{...editing,id,name:String(data.get('name')),root:String(data.get('root')),checklistPath:String(data.get('checklistPath')||'')}:{...editing,id,name:String(data.get('name')),kind:String(data.get('kind')),source:String(data.get('source')),projectId:String(data.get('projectId')||''),enabled:editing&&'enabled' in editing?editing.enabled:true};const ok=await perform(()=>api.mutate({entity:project?'project':'monitor',action:'upsert',value},baseRevision),'등록했습니다.');if(ok){setForm(null);setEditing(null);}}
  const timeErrors=settings&&validateTimes?attendanceFieldErrors(settings):{};
  async function save(e:FormEvent){
@@ -631,7 +656,9 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  {remove&&<Modal title={remove.entity==='project'?'프로젝트 제거':'모니터링 항목 제거'} returnFocus={mutationTrigger.current} onClose={()=>setRemove(null)}>{error&&<p className="alert error">{error}</p>}<p className="modal-copy">{remove.item.name} 항목을 목록에서 제거합니다. 원본 파일과 프로젝트는 보존합니다.</p><div className="modal-actions"><button className="subtle-button" autoFocus onClick={()=>setRemove(null)}>취소</button><button className="danger-button" disabled={busy} onClick={()=>void perform(()=>api.mutate({entity:remove.entity,action:'remove',id:remove.item.id},baseRevision),'항목을 제거했습니다.').then(ok=>{if(ok)setRemove(null);})}>{remove.entity==='project'?'목록에서 제거':'항목 제거'}</button></div></Modal>}
  {orderEditor&&<ProjectOrderDialog api={api} registry={orderEditor.registry} returnFocus={orderEditor.opener} onClose={()=>setOrderEditor(undefined)}
   onSaved={async()=>{await load(true);setNotice('프로젝트 순서를 저장했습니다.');setOrderEditor(undefined);}}/>}
- {projectAction&&<ProjectActionDialog key={projectAction.project.id+projectAction.action} api={knowledge} value={projectAction}
+ {projectAction?.action==='resume'?<ProjectResume key={projectAction.project.id} api={knowledge} value={projectAction}
+  checkGit={api.checkProjectGit} refresh={actionGit?.root===projectAction.project.root?actionGit:undefined} onClose={()=>setProjectAction(null)}/>
+ :projectAction&&<ProjectActionDialog key={projectAction.project.id+projectAction.action} api={knowledge} value={{...projectAction,action:projectAction.action}}
   onClose={()=>setProjectAction(null)}
   onSettings={request=>{setProjectAction(null);setPage('settings');setDocumentsOpen(true);setDocumentRequest(request);}}
   onProgressSettings={projectId=>{

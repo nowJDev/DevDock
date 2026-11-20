@@ -17,7 +17,7 @@ fn report_date(name: &str, metadata: &fs::Metadata) -> Option<NaiveDate> {
         })
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

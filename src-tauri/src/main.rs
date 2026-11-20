@@ -184,6 +184,7 @@ fn main() {
             desktop::knowledge_command,
             desktop::get_snapshot,
             desktop::get_registry,
+            desktop::check_project_git,
             desktop::mutate_registry,
             desktop::save_settings,
             desktop::get_history,

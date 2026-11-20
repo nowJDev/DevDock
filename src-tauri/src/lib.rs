@@ -2,6 +2,8 @@
 pub(crate) mod child_process;
 pub mod daemon;
 pub mod knowledge;
+#[cfg(any(feature = "desktop", test))]
+mod project_git;
 pub mod runtime;
 pub mod service;
 pub mod smartone;

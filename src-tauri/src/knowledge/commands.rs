@@ -16,6 +16,9 @@ enum Command {
     ListReportHandoverFiles {
         project_id: String,
     },
+    GetProjectResumeDocuments {
+        project_id: String,
+    },
     SaveReportProfile {
         profile: Value,
         expected_revision: i64,
@@ -256,6 +259,7 @@ pub fn read_only(input: &Value) -> bool {
             "get_document_config"
                 | "get_report_profile"
                 | "list_report_handover_files"
+                | "get_project_resume_documents"
                 | "get_document_source_states"
                 | "list_project_documents"
                 | "read_document_version"
@@ -281,6 +285,9 @@ impl KnowledgeService {
             Command::GetReportProfile { project_id } => self.get_report_profile(&project_id),
             Command::ListReportHandoverFiles { project_id } => {
                 self.list_report_handover_files(&project_id)
+            }
+            Command::GetProjectResumeDocuments { project_id } => {
+                self.get_project_resume_documents(&project_id)
             }
             Command::SaveReportProfile {
                 profile,

@@ -14,6 +14,7 @@ mod refresh_changes;
 mod refresh_cutover;
 pub mod report_ipc;
 mod report_picker;
+mod resume_documents;
 pub mod report_worker;
 pub mod reports;
 pub mod scanner;

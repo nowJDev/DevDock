@@ -369,6 +369,35 @@ pub mod desktop {
         blocking(move || e.registry()).await
     }
     #[tauri::command]
+    pub async fn check_project_git(
+        s: State<'_, Runtime>,
+        project_id: String,
+        remote: bool,
+    ) -> Result<Value, String> {
+        static CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let permit = CHECKS.acquire().await.map_err(|e| e.to_string())?;
+        let engine = s.engine.clone();
+        blocking(move || {
+            let _permit = permit;
+            let registry = engine
+                .registry()
+                .map_err(|_| "프로젝트 등록 정보를 읽을 수 없습니다.".to_owned())?;
+            let root = registry["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|project| project["id"] == project_id && project["archived"] != true)
+                .and_then(|project| project["root"].as_str())
+                .map(std::path::Path::new)
+                .filter(|root| root.is_absolute());
+            Ok(match root {
+                Some(root) => crate::project_git::inspect(root, remote),
+                None => crate::project_git::unavailable("등록된 프로젝트 작업 폴더가 없습니다."),
+            })
+        })
+        .await
+    }
+    #[tauri::command]
     pub async fn mutate_registry(
         app: AppHandle,
         s: State<'_, Runtime>,
