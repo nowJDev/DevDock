@@ -337,44 +337,24 @@ impl Drop for ScanStage {
         let _ = fs::remove_dir(&self.0);
     }
 }
-struct ScanLock {
-    path: PathBuf,
-    token: String,
-}
-impl Drop for ScanLock {
-    fn drop(&mut self) {
-        if fs::read_to_string(&self.path).ok().as_deref() == Some(&self.token) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-fn acquire(data: &Path, location: &str) -> Result<ScanLock> {
+fn acquire(data: &Path, location: &str) -> Result<fs::File> {
     let path = data.join(format!("document-scan-{location}.lock"));
-    if fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > Duration::from_secs(300))
-    {
-        let _ = fs::remove_file(&path);
-    }
-    let token = Uuid::new_v4().to_string();
-    let mut f = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
+        .read(true)
         .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                SCAN_BUSY.into()
-            } else {
-                err(error)
-            }
-        })?;
-    f.write_all(token.as_bytes()).map_err(err)?;
-    Ok(ScanLock { path, token })
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(err)?;
+    // 파일을 유지하고 프로세스의 열린 핸들로만 잠금 소유권을 결정한다.
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => SCAN_BUSY.into(),
+        fs::TryLockError::Error(error) => err(error),
+    })?;
+    Ok(file)
 }
 
-fn wait_for_lock(data: &Path, location: &str, deadline: Instant) -> Result<ScanLock> {
+fn wait_for_lock(data: &Path, location: &str, deadline: Instant) -> Result<fs::File> {
     loop {
         match acquire(data, location) {
             Err(error) if error == SCAN_BUSY && Instant::now() < deadline => {
@@ -396,7 +376,7 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
                 detail.map(str::to_owned),
             )
         }
-        Err(error) if error == SCAN_BUSY || error == REFRESH_DELAYED => ("delayed".into(), None),
+        Err(error) if error == SCAN_BUSY || error == REFRESH_DELAYED => ("delayed".into(), Some(error)),
         Err(error) => ("error".into(), Some(error)),
     };
     let reason = match state.as_str() {
@@ -406,7 +386,8 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
         "invalidRoot" => Some("문서 폴더 경로를 확인해 주세요."),
         "partial" => Some("일부 문서를 읽지 못했습니다."),
         "timeout" => Some("문서 읽기 제한 시간을 초과했습니다."),
-        "delayed" => Some("문서 검사 중이거나 확인 제한 시간을 초과했습니다."),
+        "delayed" if detail.as_deref() == Some(SCAN_BUSY) => Some("다른 문서 확인 작업이 진행 중입니다."),
+        "delayed" => Some("이번 새로고침의 전체 확인 시간 안에 이 원본을 읽지 못했습니다."),
         _ if detail.as_deref() == Some("scan_config_conflict") => {
             Some("문서 연결 설정이 변경됐습니다. 다시 확인해 주세요.")
         }
@@ -589,7 +570,10 @@ impl KnowledgeService {
                         if subset.is_empty() {
                             return Ok(vec![]);
                         }
+                        let manual_gate = format!("{location}-manual");
+                        let scheduling = acquire(self.engine.data_dir(), &manual_gate)?;
                         let _lock = acquire(self.engine.data_dir(), location)?;
+                        drop(scheduling);
                         subset
                             .into_iter()
                             .map(|source| self.scan_source(source, run))
@@ -675,7 +659,7 @@ impl KnowledgeService {
                             subset,
                             run,
                             requested_at,
-                            started + LOCK_WAIT,
+                            started + REFRESH_TIMEOUT,
                         )
                     })
                 })
@@ -735,6 +719,15 @@ impl KnowledgeService {
         if sources.is_empty() {
             return vec![];
         }
+        let manual_gate = format!("{location}-manual");
+        let _manual = match wait_for_lock(self.engine.data_dir(), &manual_gate, lock_deadline) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return sources.into_iter().map(|(source, projects)| {
+                    refresh_report(source, projects, Err(error.clone()))
+                }).collect();
+            }
+        };
         let first = acquire(self.engine.data_dir(), location);
         let shared_scan = first.as_ref().err().is_some_and(|error| error == SCAN_BUSY);
         let lock = if shared_scan {
@@ -832,9 +825,9 @@ impl KnowledgeService {
         {
             return Err("scan job mismatch".into());
         }
-        let cache_deadline = run.deadline.map(|deadline| deadline.min(Instant::now() + LOCK_WAIT));
+        let cache_deadline = Some(run.deadline.unwrap_or_else(|| Instant::now() + LOCK_WAIT));
         if let Err(error) = self.ingest_scan_result_before(&result, &stage, cache_deadline) {
-            if error != "scan_config_conflict" && (run.deadline.is_none() || error != SCAN_BUSY) {
+            if error != "scan_config_conflict" && error != SCAN_BUSY {
                 self.update_source_state(
                     id,
                     Some(json!({"state":"error","error":error,"checkedAt":now()})),
@@ -1122,7 +1115,13 @@ impl KnowledgeService {
             let k = self.clone();
             std::thread::spawn(move || loop {
                 let tick = Instant::now();
-                if let (Ok(cfg), Ok(states)) = (k.get_document_config(), k.source_states()) {
+                if let (Ok(cfg), Ok(states), Ok(registry)) =
+                    (k.get_document_config(), k.source_states(), k.engine.registry())
+                {
+                    let active: HashSet<_> = registry["projects"].as_array().into_iter().flatten()
+                        .filter(|p| p["archived"] != true)
+                        .filter_map(|p| p["id"].as_str())
+                        .collect();
                     let time = chrono::Utc::now();
                     let ids: Vec<_> = cfg["sources"]
                         .as_array()
@@ -1132,6 +1131,8 @@ impl KnowledgeService {
                             s["enabled"] == true
                                 && s["archived"] != true
                                 && s["location"] == location
+                                && (s["scope"] == "global"
+                                    || s["projectId"].as_str().is_some_and(|id| active.contains(id)))
                         })
                         .filter(|s| {
                             states["sources"]
@@ -1141,6 +1142,9 @@ impl KnowledgeService {
                                 .find(|v| v["sourceId"] == s["sourceId"])
                                 .is_none_or(|v| {
                                     v["state"] == "online"
+                                        || v["errors"].as_array().is_some_and(|errors| {
+                                            errors.iter().any(|error| error == SCAN_BUSY)
+                                        })
                                         || v["nextRetryAt"]
                                             .as_str()
                                             .and_then(|v| {

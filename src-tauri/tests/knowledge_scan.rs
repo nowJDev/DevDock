@@ -310,3 +310,54 @@ fn failed_scan_ingest_cleans_worker_staging() {
         0
     );
 }
+
+#[test]
+fn leftover_lock_files_do_not_block_a_refresh() {
+    let (_dir, engine, root) = fixture();
+    fs::write(Path::new(&root).join("checklist.md"), "- [x] T1").unwrap();
+    for kind in ["nas", "cache"] {
+        fs::write(engine.data_dir().join(format!("document-scan-{kind}.lock")), "old-process-token").unwrap();
+    }
+    let knowledge = engine.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    let reply = knowledge.refresh_project_sources(None).unwrap();
+    assert_eq!(reply["sources"][0]["state"], "online", "{reply}");
+    assert_eq!(knowledge.list_project_documents("p", 0).unwrap()["documents"][0]["path"], "checklist.md");
+}
+
+#[test]
+fn an_automatic_scan_waits_for_a_live_cache_writer() {
+    let (_dir, engine, root) = fixture();
+    fs::write(Path::new(&root).join("checklist.md"), "- [x] T1").unwrap();
+    let file = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(engine.data_dir().join("document-scan-cache.lock"))
+        .unwrap();
+    file.lock().unwrap();
+    std::thread::scope(|scope| {
+        let scan = scope.spawn(|| engine.knowledge().scan_with_executable(
+            &["s".into()],
+            false,
+            Path::new(env!("CARGO_BIN_EXE_devdock-cli")),
+            Duration::from_secs(5),
+        ));
+        let staging = engine.data_dir().join("document-staging");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let worker_ready = || {
+            staging.read_dir().ok().into_iter().flatten().flatten()
+                .any(|entry| entry.path().join("result.json").is_file())
+        };
+        while !worker_ready() && !scan.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(worker_ready(), "the scan worker must finish while the cache is locked");
+        assert!(!scan.is_finished());
+        assert!(engine.knowledge().list_project_documents("p", 0).unwrap()["documents"]
+            .as_array().unwrap().is_empty());
+        drop(file);
+        assert_eq!(scan.join().unwrap().unwrap()["sources"][0]["state"], "online");
+    });
+}

@@ -1,5 +1,5 @@
 // 수동 새로고침의 진행 단계와 프로젝트별 결과를 표시한다.
-import {Check,Loader2,X} from 'lucide-react';
+import {Check,CircleAlert,Loader2,X} from 'lucide-react';
 import type {ProjectRefreshReview} from '../knowledge/contracts';
 import '../styles/refresh-status.css';
 
@@ -35,12 +35,16 @@ export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,s
  const review=rows.filter(p=>p.review?.documents.length).length;
  const failed=rows.filter(p=>p.issues.length&&!p.delayed).length;
  const delayed=rows.filter(p=>p.delayed).length;
- const counts=[updated&&'수치 갱신 '+updated+'개',review&&'검토 필요 '+review+'개',failed&&'읽기 실패 '+failed+'개',delayed&&'확인 지연 '+delayed+'개'].filter(Boolean);
- const complete=result?.issues.length?'일부 확인 필요':'확인 완료';
+ const allDelayed=delayed>0&&delayed===rows.length;
+ const hasIssues=Boolean(failed||delayed||result?.issues.length);
+ const delaySummary=allDelayed?delayed+'개 프로젝트':'확인 지연 '+delayed+'개';
+ const counts=[updated&&'수치 갱신 '+updated+'개',review&&'검토 필요 '+review+'개',failed&&'읽기 실패 '+failed+'개',delayed&&delaySummary].filter(Boolean);
+ const heading=allDelayed?'원본 확인 지연':hasIssues?'일부 확인 필요':'확인 완료';
+ const StatusIcon=phase?Loader2:hasIssues?CircleAlert:Check;
  return <section className="refresh-status" aria-label={phase?'새로고침 진행 상태':'새로고침 결과'}>
   <div className="refresh-status-heading">
-   {phase?<Loader2 className="spin" size={17} aria-hidden="true"/>:<Check size={17} aria-hidden="true"/>}
-   <p role="status">{phase||complete+' · '+(counts.join(' · ')||(rows.length?'변경 없음':result?.issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
+   <StatusIcon className={phase?'spin':undefined} size={17} aria-hidden="true"/>
+   <p role="status">{phase||heading+' · '+(counts.join(' · ')||(rows.length?'변경 없음':result?.issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
    {!phase&&<button type="button" className="icon-button" aria-label="새로고침 결과 닫기" onClick={onDismiss}><X size={16}/></button>}
   </div>
   {!phase&&result?.preview&&<p className="small">읽기 전용 미리보기 · 저장된 문서 자료를 표시합니다.</p>}

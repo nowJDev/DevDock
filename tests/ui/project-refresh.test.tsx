@@ -64,9 +64,28 @@ it('refreshes a healthy project while keeping the last good counts for a failed 
  const retained=screen.getByRole('button',{name:'두 번째 프로젝트 상세 열기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  const summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getByRole('status')).toHaveTextContent('일부 확인 필요');
  expect(within(summary).getByText('수치 갱신')).toBeVisible();
  expect(within(summary).getByText('읽기 실패')).toBeVisible();
  expect(within(summary).getByText(/NAS 시간 초과/)).toBeVisible();
  expect(within(updated).getByText('완료 보고 2')).toBeVisible();
  expect(within(retained).getByText('전체 5개')).toBeVisible();
+});
+
+it('reports a source check delay instead of completing a refresh when all projects are waiting',async()=>{
+ const api=dashboardFixture();
+ const first=await api.snapshot();
+ const p=first.projects[0];
+ first.projects=[p,{...p,id:'other',name:'두 번째 프로젝트'}];
+ const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
+  if(command==='refresh_project_sources')return {sources:[{sourceId:'local',projectIds:[p.id,'other'],state:'delayed',reason:'다른 문서 확인이 진행 중입니다.'}]} as T;
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ const summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getByRole('status')).toHaveTextContent('원본 확인 지연 · 2개 프로젝트');
+ expect(within(summary).getByRole('status')).not.toHaveTextContent('확인 완료');
 });
