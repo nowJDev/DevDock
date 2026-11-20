@@ -12,7 +12,7 @@ function rangeFor(days:number,end:string){const d=new Date(end+'T00:00:00Z');d.s
 interface HistoryRead {key:string;projectId:string;basis:string;range:{from:string;through:string};history:ProjectHistory}
 export default function KnowledgeHistory({api,project,progress,refreshVersion,onRefresh,today}:{api:KnowledgeApi;project:ProjectProgress;progress:ProjectProgressView;refreshVersion:number;onRefresh:()=>void;today?:string}){
  const initialBasis=progress.basis?.kind==='legacy'?progress.bases.find(b=>b.kind!=='legacy')??progress.basis:progress.basis;
- const initialDays=progress.mode==='legacy'&&initialBasis&&initialBasis.kind!=='legacy'?30:7;
+ const initialDays=initialBasis&&initialBasis.kind!=='legacy'?30:7;
  const [basis,setBasis]=useState(initialBasis?.basisId??'legacy'),[version,setVersion]=useState(initialBasis?.version??0),[period,setPeriod]=useState(String(initialDays)),[range,setRange]=useState(()=>rangeFor(initialDays,today??kstToday())),[draftRange,setDraftRange]=useState(()=>rangeFor(initialDays,today??kstToday())),[manual,setManual]=useState(0),[error,setError]=useState(''),[day,setDay]=useState<{date:string;point?:HistoryPoint;opener:HTMLElement|null}|null>(null),[sourceText,setSourceText]=useState(''),[sourceError,setSourceError]=useState('');
  const [read,setRead]=useState<{ready?:HistoryRead;error?:{key:string;message:string};pending?:string}>({});
  const end=useMemo(()=>today??kstToday(),[today,refreshVersion]);

@@ -59,3 +59,13 @@ it('labels the approved current state in both the table and the evidence dialog'
  await user.click(screen.getByRole('button',{name:'2026-01-02 근거 보기'}));
  expect(await screen.findByRole('dialog')).toHaveTextContent('승인 반영');
 });
+it('opens the last 30 days for the default official progress basis',async()=>{
+ chart.init.mockReturnValue(chart);
+ const basis:NonNullable<ProjectProgressView['basis']>={basisId:'official',version:1,projectId:'p',kind:'development',name:'공식 체크리스트',tasks:[],authoritativeSourceIds:['s'],sourceVersionIds:['v']};
+ const f=knowledgeFixture({history:vi.fn(async(_p,_b,from,through)=>({...history([point('2026-01-01','reconstructed')]),basisId:'official',from,through}))});
+ render(<KnowledgeHistory api={f.api} project={project} progress={{...legacyProgress,mode:'managed',basis,bases:[basis]}} refreshVersion={0} onRefresh={()=>undefined} today="2026-01-20"/>);
+ expect(screen.getByLabelText('차트 진행 기준')).toHaveValue('official');
+ expect(screen.getByLabelText('기준별 차트 기간')).toHaveValue('30');
+ await userEvent.setup().click(await screen.findByText('일별 데이터 표'));
+ expect(screen.getByRole('button',{name:'2026-01-01 근거 보기'})).toBeVisible();
+});
