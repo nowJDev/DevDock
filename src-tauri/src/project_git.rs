@@ -72,7 +72,7 @@ fn output(
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "Never")
-        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .env("GIT_ALLOW_PROTOCOL", "http:https:ssh:file")
         .env(
             "GIT_SSH_COMMAND",
             "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes",
@@ -361,7 +361,15 @@ pub(crate) fn inspect(root: &Path, remote: bool) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, process::Command};
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        path::Path,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
 
     fn git(root: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -390,6 +398,53 @@ mod tests {
             ],
         );
         git(root, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn reads_the_configured_http_remote() {
+        let local = tempfile::tempdir().unwrap();
+        git(local.path(), &["init", "-b", "main"]);
+        let head = commit(local.path(), "initial");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+        git(local.path(), &["remote", "add", "origin", &url]);
+        git(
+            local.path(),
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        git(
+            local.path(),
+            &["branch", "--set-upstream-to", "origin/main"],
+        );
+        let advertised = format!("{head}\trefs/heads/main\n");
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                let body = if request.contains("/info/refs") {
+                    &advertised
+                } else {
+                    "ref: refs/heads/main\n"
+                };
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                if request.contains("/HEAD ") {
+                    break;
+                }
+            }
+        });
+        let checked = super::inspect(local.path(), true);
+        server.join().unwrap();
+        assert_eq!(checked["remote"]["state"], "ok", "{checked}");
+        assert_eq!(checked["remote"]["head"], head);
     }
 
     #[test]
