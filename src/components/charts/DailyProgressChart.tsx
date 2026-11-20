@@ -194,7 +194,7 @@ export default function DailyProgressChart({points, days, today, projectName,pro
           symbol: 'circle',
           symbolSize: metric.symbolSize,
           showAllSymbol: true,
-          connectNulls: false,
+          connectNulls: true,
           lineStyle: {width: 2, type: metric.lineType},
         })),
       });

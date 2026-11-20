@@ -114,7 +114,7 @@ describe('DailyProgressChart', () => {
     expect(verified).toHaveAttribute('aria-pressed', 'false');
   });
 
-  it('uses the same dates, gaps, and changing counts in the chart and keyboard-accessible table', async () => {
+  it('joins recorded points without filling gaps in the chart or the keyboard-accessible table', async () => {
     const user = userEvent.setup();
     const first = point('2026-03-04', {total: 0, verified: 0, reportedComplete: 0});
     const latest = point(today, {
@@ -135,12 +135,13 @@ describe('DailyProgressChart', () => {
         data: ['2026-03-04', '2026-03-05', '2026-03-06', '2026-03-07', '2026-03-08', '2026-03-09', today],
       }),
       series: [
-        expect.objectContaining({name: '전체 작업', connectNulls: false, data: [0, null, null, null, null, null, 7]}),
-        expect.objectContaining({name: '검증 완료', connectNulls: false, data: [0, null, null, null, null, null, 3]}),
-        expect.objectContaining({name: '미검증 완료 보고', connectNulls: false, data: [0, null, null, null, null, null, 2]}),
-        expect.objectContaining({name: '진행 중', connectNulls: false, data: [null, null, null, null, null, null, 1]}),
+        expect.objectContaining({name: '전체 작업', connectNulls: true, data: [0, null, null, null, null, null, 7]}),
+        expect.objectContaining({name: '검증 완료', connectNulls: true, data: [0, null, null, null, null, null, 3]}),
+        expect.objectContaining({name: '미검증 완료 보고', connectNulls: true, data: [0, null, null, null, null, null, 2]}),
+        expect.objectContaining({name: '진행 중', connectNulls: true, data: [null, null, null, null, null, null, 1]}),
       ],
     })));
+    expect(chart.setOption.mock.lastCall?.[0].tooltip.formatter([{dataIndex: 1}])).toBe('2026-03-05\n미수집');
 
     for (const label of ['전체 작업', '검증 완료', '미검증 완료 보고', '진행 중']) {
       await user.tab();
