@@ -41,12 +41,14 @@ fn receipt_is_not_product_acceptance() {
 }
 #[test]
 fn delivery_and_markdown_keep_reported_distinct_from_verified() {
-    let data = json!({"schema_version":1,"tasks":[{"id":"T1","title":"설비","status":"done","checks":{"automated":{"status":"passed","evidence":[]},"review":{"status":"passed","evidence":[]}}},{"id":"T2","title":"입력","status":"waiting"}]});
+    let data = json!({"schema_version":1,"tasks":[{"id":"T1","title":"설비","status":"done","checks":{"automated":{"status":"passed","evidence":[]},"review":{"status":"passed","evidence":[]}}},{"id":"T2","title":"입력","status":"waiting"},{"id":"T3","title":"검증 중","status":"verifying"}]});
     let cs = parse_document("v", "abc", &data.to_string(), "delivery-tasks.json").unwrap();
     let tasks = cs[0]["proposedChanges"]["tasks"].as_array().unwrap();
     assert_eq!(tasks[0]["state"], "reportedComplete");
     assert_ne!(tasks[0]["verified"], true);
     assert_eq!(tasks[1]["state"], "blocked");
+    assert_eq!(tasks[2]["state"], "inProgress");
+    assert_ne!(tasks[2]["verified"], true);
     let cs = parse_document(
         "v",
         "abc",

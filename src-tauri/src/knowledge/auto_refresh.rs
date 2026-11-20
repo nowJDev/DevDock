@@ -212,6 +212,14 @@ impl KnowledgeService {
 
         let mut expected_tasks = BTreeMap::new();
         for document in &bindings {
+            let official_weekly_checklist = basis["kind"] == "development"
+                && document
+                    .path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case("VTS_PC_VR_통합_뷰어_진행_체크리스트.md")
+                    });
             let previous = parse_tasks(
                 self,
                 &document.previous_id,
@@ -240,7 +248,7 @@ impl KnowledgeService {
                 let Some(after) = current.remove(&id) else {
                     return Ok(None);
                 };
-                if !same_structure(&before, &after)
+                if !same_structure(&before, &after, official_weekly_checklist)
                     || expected_tasks.insert(id, (before, after)).is_some()
                 {
                     return Ok(None);
@@ -419,8 +427,22 @@ fn parse_tasks(
     Ok((!by_id.is_empty()).then_some(by_id))
 }
 
-fn same_structure(previous: &Value, current: &Value) -> bool {
-    previous["title"] == current["title"]
+fn same_structure(previous: &Value, current: &Value, official_weekly_checklist: bool) -> bool {
+    // 공식 주차별 체크리스트는 완료 행의 설명에 검증 결과를 기록한다.
+    let completion_note = official_weekly_checklist
+        && previous["state"] != "reportedComplete"
+        && current["state"] == "reportedComplete"
+        && current["taskId"]
+            .as_str()
+            .and_then(|id| id.strip_prefix('W'))
+            .and_then(|id| id.split_once('-'))
+            .is_some_and(|(week, item)| {
+                !week.is_empty()
+                    && week.bytes().all(|b| b.is_ascii_digit())
+                    && item.len() == 2
+                    && item.bytes().all(|b| b.is_ascii_digit())
+            });
+    (previous["title"] == current["title"] || completion_note)
         && previous["parentId"] == current["parentId"]
         && previous["revision"] == current["revision"]
         && (previous["state"] == "cancelled") == (current["state"] == "cancelled")

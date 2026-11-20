@@ -102,12 +102,13 @@ fn candidate(
     v["fingerprint"] = json!(sha256(v.to_string().as_bytes()));
     v
 }
-fn task_state(state: &str) -> Result<&'static str> {
+fn task_state(state: &str, delivery: bool) -> Result<&'static str> {
     match state {
         "done" | "completed" | "reportedComplete" => Ok("reportedComplete"),
         "waiting" | "blocked" => Ok("blocked"),
         "planned" | "pending" | "todo" => Ok("pending"),
         "inProgress" | "doing" => Ok("inProgress"),
+        "verifying" if delivery => Ok("inProgress"),
         "cancelled" => Ok("cancelled"),
         _ => Err(format!("unsupported task state: {state}")),
     }
@@ -247,6 +248,7 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
         let Some(tasks) = v["tasks"].as_array() else {
             return Ok(vec![]);
         };
+        let delivery = v["schema_version"] == 1;
         let mut out = vec![];
         for (i, t) in tasks.iter().enumerate() {
             let id = t["id"].as_str().ok_or("task id missing")?;
@@ -255,11 +257,11 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
                 .or_else(|| t.get("state"))
                 .and_then(Value::as_str)
                 .ok_or("task state missing")?;
-            out.push(json!({"taskId":id,"title":t.get("title").or_else(||t.get("name")).and_then(Value::as_str).unwrap_or(id),"revision":t["revision"].as_i64().filter(|v|*v>0).unwrap_or(1),"state":task_state(state)?,"parentId":t["parentId"].as_str().or_else(||t["parent_id"].as_str()),"sourceSpan":span(version,hash,json!({"jsonPointer":format!("/tasks/{i}")}))}));
+            out.push(json!({"taskId":id,"title":t.get("title").or_else(||t.get("name")).and_then(Value::as_str).unwrap_or(id),"revision":t["revision"].as_i64().filter(|v|*v>0).unwrap_or(1),"state":task_state(state, delivery)?,"parentId":t["parentId"].as_str().or_else(||t["parent_id"].as_str()),"sourceSpan":span(version,hash,json!({"jsonPointer":format!("/tasks/{i}")}))}));
         }
         return Ok(vec![candidate(
             "basisDefinition",
-            json!({"name":path,"kind":if v["schema_version"]==1{"development"}else{"summary"},"tasks":out}),
+            json!({"name":path,"kind":if delivery{"development"}else{"summary"},"tasks":out}),
             vec![span(version, hash, json!({"jsonPointer":"/tasks"}))],
             None,
             None,

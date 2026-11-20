@@ -1,5 +1,6 @@
 // 수동 새로고침의 진행 단계와 프로젝트별 결과를 표시한다.
 import {Check,CircleAlert,Loader2,X} from 'lucide-react';
+import type {RemoteGitState} from '../contracts';
 import type {ProjectRefreshReview} from '../knowledge/contracts';
 import '../styles/refresh-status.css';
 
@@ -11,6 +12,7 @@ export interface RefreshProjectResult {
  appliedDocuments?:number;
  syncIssue?:string;
  gitState?:'ok'|'failed'|'unconfigured'|'unavailable';
+ gitRemote?:RemoteGitState;
  review?:ProjectRefreshReview;
  issues:string[];
  delayed:boolean;
@@ -51,7 +53,7 @@ export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,s
  return <section className="refresh-status" aria-label={phase?'새로고침 진행 상태':'새로고침 결과'}>
   <div className="refresh-status-heading">
    <StatusIcon className={phase?'spin':undefined} size={17} aria-hidden="true"/>
-   <p role="status">{phase||heading+' · '+(counts.join(' · ')||(rows.length?'변경 없음':result?.issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
+   <p role="status">{phase||heading+' · '+(counts.join(' · ')||(rows.length?'진행률 변경 없음':result?.issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
    {!phase&&<button type="button" className="icon-button" aria-label="새로고침 결과 닫기" onClick={onDismiss}><X size={16}/></button>}
   </div>
   {!phase&&result?.preview&&<p className="small">읽기 전용 미리보기 · 저장된 문서 자료를 표시합니다.</p>}
@@ -64,9 +66,9 @@ export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,s
     {row.updated&&!row.updatedTasks&&!row.appliedDocuments&&<span className="good-text">수치 갱신</span>}
     {!!row.review?.documents.length&&<span>참고 자료 {row.review.documents.length}건</span>}
     {!!row.issues.length&&<span className="warning-text">{row.delayed?'확인 지연':'읽기 실패'}</span>}
-    {!row.updated&&!row.updatedTasks&&!row.appliedDocuments&&!row.review?.documents.length&&!row.issues.length&&!row.syncIssue&&<span>변경 없음</span>}
+    {!row.updated&&!row.updatedTasks&&!row.appliedDocuments&&!row.review?.documents.length&&!row.issues.length&&!row.syncIssue&&<span>진행률 변경 없음</span>}
     {row.syncIssue&&<span className="warning-text">{row.syncIssue}</span>}
-    {row.gitState==='ok'&&<span className="good-text">원격 Git 확인</span>}
+    {row.gitState==='ok'&&<span className="good-text">원격 Git 확인{row.gitRemote?.ref&&row.gitRemote.head&&` · ${row.gitRemote.ref} ${row.gitRemote.head.slice(0,7)}`}</span>}
     {row.gitState==='unconfigured'&&<span>Git 추적 브랜치 미설정</span>}
     {row.gitState==='failed'&&<span className="warning-text">원격 Git 확인 실패</span>}
     {row.gitState==='unavailable'&&<span className="warning-text">Git 확인 불가</span>}

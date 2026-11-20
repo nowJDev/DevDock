@@ -328,6 +328,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const chartToday=useMemo(()=>localDate(snapshot?.now??new Date().toISOString()),[dailyProjectId,days,chartRefresh]);
  const dailyHistory=useProjectHistory(api,showObservedChart?overviewProjectId:undefined,days*24,chartRefresh,chartToday);
  const refreshChart=()=>setChartRefresh(n=>n+1);
+ const chartRefreshDisabled=busy||Boolean(refreshPhase);
  const managedDetail=page==='projects'&&selected?.progressMode==='managed';
  const detailProgress=useOverviewProgress(knowledge,managedDetail?selected?.id:undefined,chartRefresh);
  const detailHistory=useProjectHistory(api,page==='projects'&&!managedDetail?selected?.id:undefined,24,chartRefresh);
@@ -435,6 +436,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
       updatedTasks:synced?.updatedTasks,appliedDocuments:synced?.appliedDocuments,
       syncIssue:synced?.error?'진행률 자동 반영 실패. '+synced.error:undefined,
       gitState:gitStatus?.state==='unavailable'?'unavailable' as const:gitStatus?.remote?.state,
+      gitRemote:gitStatus?.remote,
       issues:[...new Set([...snapshotIssues,...documentIssues,...failures.map(sourceIssue)])],
       delayed:!snapshotIssues.length&&!documentIssues.length&&failures.length>0&&failures.every(s=>s.state==='delayed')};
     });
@@ -547,13 +549,13 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
       {activeProjects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
      </select>
      {showObservedChart&&<><select aria-label="진행현황 기간" value={days} onChange={e=>setDays(e.target.value==='30'?30:7)}><option value={7}>최근 7일</option><option value={30}>최근 30일</option></select>
-     <button type="button" className="subtle-button" aria-label="일별 차트 새로고침" onClick={refreshChart}><RefreshCw size={14}/>새로고침</button></>}
+     <button type="button" className="subtle-button" aria-label="일별 차트 새로고침" disabled={chartRefreshDisabled} onClick={()=>void refreshWorkspace(dailyProject.id)}><RefreshCw size={14}/>새로고침</button></>}
     </div>}
    </div>
    {dailyProject?<div className="daily-panel-content">
     <h3 className="daily-selected">{dailyProject.name}</h3>
     <ProjectSource project={dailyProject} current/>
-    {documentChart?<KnowledgeHistory key={dailyProject.id+':'+(dailyProject.progressBasisId??'legacy')} api={knowledge} project={dailyProject} progress={documentChart} refreshVersion={chartRefresh} onRefresh={refreshChart}/>
+    {documentChart?<KnowledgeHistory key={dailyProject.id+':'+(dailyProject.progressBasisId??'legacy')} api={knowledge} project={dailyProject} progress={documentChart} refreshVersion={chartRefresh} refreshing={chartRefreshDisabled} onRefresh={()=>void refreshWorkspace(dailyProject.id)}/>
      :managedChart&&overviewProgress?.error?<HistoryError message={overviewProgress.error} onRetry={refreshChart}/>
      :<>
       {dailyHistory.error&&<HistoryError message={(shownDays?`최근 ${shownDays}일 표시 중 · `:'')+dailyHistory.error.message} onRetry={dailyHistory.retry}/>}
@@ -590,7 +592,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    <h3 className="detail-subheading">프로젝트 진행 추이</h3>
    {managedDetail
     ?detailProgress?.view
-     ?<KnowledgeHistory key={selected.id+':'+(selected.progressBasisId??'')} api={knowledge} project={selected} progress={detailProgress.view} refreshVersion={chartRefresh} onRefresh={refreshChart}/>
+     ?<KnowledgeHistory key={selected.id+':'+(selected.progressBasisId??'')} api={knowledge} project={selected} progress={detailProgress.view} refreshVersion={chartRefresh} refreshing={chartRefreshDisabled} onRefresh={()=>void refreshWorkspace(selected.id)}/>
      :detailProgress?.error?<HistoryError message={detailProgress.error} onRetry={refreshChart}/>:<p role="status">진행 이력을 불러오는 중입니다.</p>
     :detailHistory.result?.state==='error'?<HistoryError message={detailHistory.result.message} onRetry={detailHistory.retry}/>
     :!detailHistory.result?<p className="empty-copy" role="status">진행 이력을 불러오는 중입니다.</p>

@@ -185,6 +185,11 @@ describe('DevDock dashboard',()=>{
   const fallback=await f.api.progress('p1');
   const counts={total:118,verified:0,reportedComplete:18,inProgress:40,blocked:0};
   const knowledge=knowledgeFixture({
+   execute:async<T,>(command:string)=>{
+    if(command==='refresh_project_sources')return {sources:[]} as T;
+    if(command==='project_refresh_changes')return {projects:[]} as T;
+    throw new Error(command);
+   },
    progress:vi.fn(async()=>({...fallback,projectId:'p1',basis,bases:[basis]})),
    history:vi.fn(async(projectId:string,basisId:string,from:string,through:string):Promise<ProjectHistory>=>({
     projectId,basisId,from,through,workEntries:[],

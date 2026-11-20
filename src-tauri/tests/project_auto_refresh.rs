@@ -152,6 +152,55 @@ fn updates_bound_status_and_history_once_without_verifying() {
 }
 
 #[test]
+fn syncs_official_weekly_completion_notes_without_renaming_approved_tasks() {
+    for (path, applied) in [
+        ("VTS_PC_VR_통합_뷰어_진행_체크리스트.md", true),
+        ("review-checklist.md", false),
+    ] {
+        let (dir, engine, _) = fixture();
+        let knowledge = engine.knowledge();
+        let file = dir.path().join("documents").join(path);
+        fs::write(
+            &file,
+            "## W4.\n- [ ] W4-01. 패널을 검증한다.\n- [ ] W4-02. 최신 값을 확인한다.\n",
+        )
+        .unwrap();
+        scan(&engine);
+        let original = knowledge.list_project_documents("p", 0).unwrap()["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|document| document["path"] == path)
+            .unwrap()["versionId"]
+            .clone();
+        knowledge.save_progress_basis(json!({
+            "basisId":"weekly", "version":1, "projectId":"p", "name":"주차별 개발", "kind":"development",
+            "authoritativeSourceIds":["s"], "sourceVersionIds":[original],
+            "tasks":[
+                {"taskId":"W4-01", "title":"패널 검증", "revision":1, "state":"pending"},
+                {"taskId":"W4-02", "title":"최신 값 확인", "revision":1, "state":"pending"}
+            ]
+        }), 0).unwrap();
+        knowledge
+            .activate_managed_progress("p", "weekly", 1)
+            .unwrap();
+
+        fs::write(&file, "## W4.\n- [x] W4-01. 실제 입력과 자동 시험으로 패널 동작을 확인했다.\n- [x] W4-02. 최신 값을 확인한다.\n").unwrap();
+        scan(&engine);
+        let completed = if applied { 2 } else { 0 };
+        assert_eq!(
+            sync(&engine, &["s"])["projects"][0]["updatedTasks"],
+            completed
+        );
+        let view = knowledge.get_project_progress("p", None).unwrap();
+        assert_eq!(view["counts"]["reportedComplete"], completed);
+        assert_eq!(view["counts"]["verified"], 0);
+        assert_eq!(view["basis"]["tasks"][0]["title"], "패널 검증");
+        assert_eq!(view["basis"]["sourceVersionIds"][0] != original, applied);
+    }
+}
+
+#[test]
 fn does_not_apply_unscanned_or_manually_conflicting_basis() {
     let (dir, engine, original) = fixture();
     let knowledge = engine.knowledge();
