@@ -27,23 +27,45 @@ describe('DevDock dashboard',()=>{
  it('shows the project introduction and material update time only in the overview row',async()=>{
   const {api,snapshot,listeners}=fixture();
   const project=snapshot.projects[0];
-  Object.assign(project,{description:'작업 현황을 모아 보는 대시보드',updatedAt:'2026-11-16T13:24:00+09:00',trackingBasis:'공식 작업 원장',sourceCapturedAt:'2026-11-17T08:10:00+09:00',verified:0});
+  snapshot.now='2026-11-23T12:48:00+09:00';
+  Object.assign(project,{description:'작업 현황을 모아 보는 대시보드',updatedAt:'2026-11-20T10:00:00+09:00',trackingBasis:'공식 작업 원장',sourceCapturedAt:'2026-11-17T08:10:00+09:00',verified:0});
   const user=userEvent.setup();
   render(<App api={api}/>);
   const row=await screen.findByRole('button',{name:'DevDock 상세 열기'});
   expect(within(row).getByText('작업 현황을 모아 보는 대시보드')).toBeVisible();
-  expect(within(row).getByText('마지막 업데이트')).toBeVisible();
-  expect(row.querySelector('time')).toHaveAttribute('datetime','2026-11-16T13:24:00+09:00');
+  expect(within(row).getByText('마지막 업데이트:')).toBeVisible();
+  expect(within(row).getByText('(3일 2시간 48분 전)')).toBeVisible();
+  expect(row.querySelector('time')).toHaveAttribute('datetime','2026-11-20T10:00:00+09:00');
   expect(within(row).queryByText('트레이 동작 구현')).not.toBeInTheDocument();
   expect(within(row).queryByText('공식 작업 원장')).not.toBeInTheDocument();
   expect(within(row).queryByText('검증 근거 미연결')).not.toBeInTheDocument();
-  Object.assign(project,{sourceCapturedAt:'2026-11-17T09:10:00+09:00'});
+  Object.assign(project,{sourceCapturedAt:'2026-11-23T12:49:00+09:00'});
+  snapshot.now='2026-11-23T12:49:00+09:00';
   await act(async()=>listeners.get('dashboard-updated')?.(null));
-  expect(row.querySelector('time')).toHaveAttribute('datetime','2026-11-16T13:24:00+09:00');
+  expect(row.querySelector('time')).toHaveAttribute('datetime','2026-11-20T10:00:00+09:00');
+  expect(within(row).getByText('(3일 2시간 49분 전)')).toBeVisible();
   await user.click(screen.getByRole('button',{name:'전체 보기'}));
   const listRow=screen.getByRole('button',{name:'DevDock 상세 열기'});
   expect(within(listRow).getByText('트레이 동작 구현')).toBeVisible();
   expect(within(listRow).getByText('공식 작업 원장')).toBeVisible();
+ });
+ it('shows recent updates without inferring elapsed time for date-only or future records',async()=>{
+  const {api,snapshot}=fixture();
+  const [sample]=snapshot.projects;
+  snapshot.now='2026-11-23T12:48:00+09:00';
+  snapshot.projects=[
+   {...sample,updatedAt:'2026-11-23T12:47:42+09:00'},
+   {...sample,id:'dated',name:'날짜만 기록',updatedAt:'2026-11-20'},
+   {...sample,id:'future',name:'시계 차이',updatedAt:'2026-11-23T12:49:00+09:00'},
+  ];
+  render(<App api={api}/>);
+  const recent=await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  expect(within(recent).getByText('(방금 전)')).toBeVisible();
+  for(const name of ['날짜만 기록','시계 차이']){
+   const row=screen.getByRole('button',{name:name+' 상세 열기'});
+   expect(row.querySelector('time')).not.toBeNull();
+   expect(row.querySelector('.project-overview-elapsed')).toBeNull();
+  }
  });
  it('shows honest overview placeholders when the introduction and source update are missing',async()=>{
   const {api,snapshot}=fixture();

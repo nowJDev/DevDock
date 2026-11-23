@@ -63,7 +63,8 @@ nav button svg,.metrics svg,.project-row-end svg,.section-heading>svg{flex:none}
 .project-copy>.project-source{margin-top:5px}
 .project-copy>.project-overview-meta{display:grid;gap:4px;line-height:1.5}
 .project-overview-description{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c7d4e7}
-.project-overview-updated{white-space:nowrap;color:var(--muted);font-variant-numeric:tabular-nums}
+.project-overview-updated{color:var(--muted);font-variant-numeric:tabular-nums}
+.project-overview-updated>span{white-space:nowrap}
 .project-row-end,.detail-actions,.monitor-actions,.monitor-badges{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
 .project-row-end,.detail-actions{justify-content:flex-end}
 .project-row-end svg{margin-left:auto}
