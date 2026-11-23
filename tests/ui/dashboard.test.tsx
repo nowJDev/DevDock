@@ -78,7 +78,7 @@ describe('DevDock dashboard',()=>{
   await screen.findByText('트레이 동작 구현');
   expect(screen.getByText('검증 완료 2')).toBeInTheDocument();
   expect(screen.getByText('완료 보고 1')).toBeInTheDocument();
-  expect(screen.getByText('전체 5개')).toBeInTheDocument();
+  expect(screen.getByText('완료 3 / 5개')).toBeInTheDocument();
  });
  it('removes a monitor without removing its project',async()=>{
   const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);

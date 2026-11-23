@@ -70,7 +70,10 @@ it('refreshes a healthy project while keeping the last good counts for a failed 
  expect(within(summary).getByText('읽기 실패')).toBeVisible();
  expect(within(summary).getByText(/NAS 시간 초과/)).toBeVisible();
  expect(within(updated).getByText('완료 보고 2')).toBeVisible();
- expect(within(retained).getByText('전체 5개')).toBeVisible();
+ expect(within(retained).getByText('완료 2 / 5개')).toBeVisible();
+ expect(within(updated).getByText('66%')).toBeVisible();
+ expect(within(retained).getByText('40%')).toBeVisible();
+ expect(within(retained).getByText('마지막 확인값')).toBeVisible();
 });
 
 it('reports a source check delay instead of completing a refresh when all projects are waiting',async()=>{

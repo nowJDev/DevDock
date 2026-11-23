@@ -1,10 +1,10 @@
 // 데몬·프로젝트·차트·근태를 구분한 모던 다크 대시보드를 제공합니다.
-import {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref,type ReactNode} from 'react';
+import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref,type ReactNode} from 'react';
 import {ArrowUpRight,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
 import type {Api,AttendanceRun,Daemon,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History,GitRefreshRecord,ProjectGitState} from './contracts';
 import {api as defaultApi} from './api';
 import DailyProgressChart from './components/charts/DailyProgressChart';
-import {progressMetrics} from './components/charts/progressMetrics';
+import ProjectCompletion from './components/ProjectCompletion';
 import ProgressChart from './components/charts/ProgressChart';
 import DocumentSettings,{type DocumentSettingsRequest} from './knowledge/DocumentSettings';
 import ProjectKnowledge from './knowledge/ProjectKnowledge';
@@ -18,6 +18,8 @@ import {knowledgeApi as defaultKnowledge,type KnowledgeApi} from './knowledge/ap
 import type {ProgressSyncResult,ProjectProgressView,ProjectRefreshReview,RefreshSourceResult} from './knowledge/contracts';
 import RefreshStatus,{RefreshActions,type RefreshResult} from './components/RefreshStatus';
 type Page='overview'|'projects'|'monitors'|'settings';
+type DashboardProject=ProjectProgress&{completionFromLastConfirmed?:true};
+type DashboardSnapshot=Omit<Snapshot,'projects'>&{projects:DashboardProject[]};
 const pages:{id:Page;label:string;icon:typeof LayoutDashboard}[]=[{id:'overview',label:'개요',icon:LayoutDashboard},{id:'projects',label:'프로젝트',icon:FolderKanban},{id:'monitors',label:'모니터링',icon:MonitorDot},{id:'settings',label:'설정',icon:Settings2}];
 const transport:Record<string,string>={healthy:'응답 정상',slow:'응답 지연',disconnected:'연결 실패',unknown:'확인 불가'};
 const activity:Record<string,string>={working:'요청 처리 중',toolRunning:'도구 실행 중',approval:'승인 대기',input:'입력 대기',idle:'대기 중',failed:'실패',unknown:'현재 활동 확인 불가'};
@@ -97,7 +99,7 @@ function DaemonDetails({daemon}:{daemon:Daemon}){
 function ProjectSource({project,summary=false,current=false}:{project:ProjectProgress;summary?:boolean;current?:boolean}){
  const prefix=current?'현재 ':'';
  return <span className="project-source">
-  {project.trackingBasis?<span><b>{prefix}집계 기준</b> <span>{project.trackingBasis}</span></span>:<span>{prefix}집계 기준 미연결</span>}
+  {project.trackingBasis?<span><b>{prefix}집계 기준</b> <span>{project.trackingBasis}</span></span>:<span>{summary&&project.total>0?'연결된 작업 기준':prefix+'집계 기준 미연결'}</span>}
   {project.sourceCapturedAt&&<span><b>{prefix}자료 기준</b> <time dateTime={project.sourceCapturedAt}>{capturedAt(project.sourceCapturedAt)}</time></span>}
   {project.verified===0&&<span>검증 근거 미연결</span>}
   {Boolean(project.sourceErrors?.length)&&(summary
@@ -105,22 +107,16 @@ function ProjectSource({project,summary=false,current=false}:{project:ProjectPro
    :<span className="warning-text">{project.sourceErrors?.map((error,i)=><span key={i}>소스 오류: {error}</span>)}</span>)}
  </span>;
 }
-function ProgressRows({projects,onSelect,onAction,selection,refreshActions}:{projects:ProjectProgress[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>};refreshActions?:(id:string)=>ReactNode}){
+function ProgressRows({projects,onSelect,onAction,selection,refreshActions}:{projects:DashboardProject[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>};refreshActions?:(id:string)=>ReactNode}){
+ const progressId=useId();
  if(!projects.length)return <div className="empty-project"><FolderKanban size={30}/><h3>첫 프로젝트를 연결하세요.</h3><p>체크리스트와 검증 근거를 연결하면 진행상황을 확인할 수 있습니다.</p></div>;
- return <div className="project-rows">{projects.map(p=>{
+ return <div className="project-rows">{projects.map((p,index)=>{
   const expanded=selection?.id===p.id;
-  return <article className="project-list-item" key={p.id}><button className="project-row" type="button" aria-label={p.name+' 상세 열기'} aria-expanded={selection?expanded:undefined} aria-controls={expanded?'project-detail':undefined} ref={expanded?selection?.rowRef:undefined} onClick={()=>onSelect(p)}>
+  const descriptionId=progressId+'-'+index;
+  return <article className="project-list-item" key={p.id}><button className="project-row" type="button" aria-label={p.name+' 상세 열기'} aria-describedby={descriptionId} aria-expanded={selection?expanded:undefined} aria-controls={expanded?'project-detail':undefined} ref={expanded?selection?.rowRef:undefined} onClick={()=>onSelect(p)}>
   <span className="project-icon"><FolderKanban size={19}/></span>
   <span className="project-copy"><strong>{p.name}</strong><span>{p.currentTask||'현재 작업 정보가 없습니다.'}</span><ProjectSource project={p} summary/></span>
-  <span className="project-progress">
-    <span className="progress-track" aria-hidden="true">
-      {progressMetrics.slice(1).map(({key,color})=><span key={key} style={{width:(p.total?p[key]/p.total*100:0)+'%',backgroundColor:color}}/>)}
-    </span>
-    <span className="progress-caption">
-      {progressMetrics.slice(1).map(({key,label,color})=><span key={key} style={{color}}>{key==='reportedComplete'?'완료 보고':label} {p[key]}</span>)}
-      <span>전체 {p.total}개</span>
-    </span>
-  </span>
+  <ProjectCompletion project={p} descriptionId={descriptionId} lastConfirmed={p.completionFromLastConfirmed}/>
   <span className="project-row-end">{p.blocked>0&&<span className="warning-count">막힘 {p.blocked}</span>}<ChevronRight size={17}/></span>
  </button>{refreshActions?.(p.id)}<ProjectActions project={p} onAction={onAction}/></article>;
  })}</div>;
@@ -201,7 +197,7 @@ function attendanceFieldErrors(settings:Settings){
  return errors;
 }
 export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Api;knowledge?:KnowledgeApi}){
- const [page,setPage]=useState<Page>('overview');const [snapshot,setSnapshot]=useState<Snapshot|null>(null);const [registry,setRegistry]=useState<Registry|null>(null);const [error,setError]=useState('');const [loadError,setLoadError]=useState('');const [subscriptionError,setSubscriptionError]=useState('');const [notice,setNotice]=useState('');const [busy,setBusy]=useState(false);const [filter,setFilter]=useState('');const [selected,setSelected]=useState<ProjectProgress|null>(null);const [form,setForm]=useState<'project'|'monitor'|null>(null);const [remove,setRemove]=useState<{entity:'project'|'monitor';item:Project|Monitor}|null>(null);const [editing,setEditing]=useState<Project|Monitor|null>(null);const [attendancePrompts,setAttendancePrompts]=useState<AttendancePrompt[]>([]);const [baseRevision,setBaseRevision]=useState<number|undefined>();const [monitorKind,setMonitorKind]=useState('checklist');const settingsDirty=useRef(false);const [settings,setSettings]=useState<Settings|null>(null);const declineRef=useRef<HTMLButtonElement>(null);
+ const [page,setPage]=useState<Page>('overview');const [snapshot,setSnapshot]=useState<DashboardSnapshot|null>(null);const [registry,setRegistry]=useState<Registry|null>(null);const [error,setError]=useState('');const [loadError,setLoadError]=useState('');const [subscriptionError,setSubscriptionError]=useState('');const [notice,setNotice]=useState('');const [busy,setBusy]=useState(false);const [filter,setFilter]=useState('');const [selected,setSelected]=useState<ProjectProgress|null>(null);const [form,setForm]=useState<'project'|'monitor'|null>(null);const [remove,setRemove]=useState<{entity:'project'|'monitor';item:Project|Monitor}|null>(null);const [editing,setEditing]=useState<Project|Monitor|null>(null);const [attendancePrompts,setAttendancePrompts]=useState<AttendancePrompt[]>([]);const [baseRevision,setBaseRevision]=useState<number|undefined>();const [monitorKind,setMonitorKind]=useState('checklist');const settingsDirty=useRef(false);const [settings,setSettings]=useState<Settings|null>(null);const declineRef=useRef<HTMLButtonElement>(null);
  const answeringAttendance=useRef(false);
  const attendancePrompt=attendancePrompts[0];
  const promptAction=attendancePrompt?attendanceActions[attendancePrompt.action]:'';
@@ -222,7 +218,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const [refreshReview,setRefreshReview]=useState<(ProjectRefreshReview&{requestId:number})>();
  const refreshSequence=useRef(0);
  const manualRefresh=useRef(false);
- const goodProjects=useRef(new Map<string,ProjectProgress>());
+ const goodProjects=useRef(new Map<string,{project:ProjectProgress;sourceKey:string}>());
  const [days,setDays]=useState<7|30>(7);
  const [dailyProjectId,setDailyProjectId]=useState<string>();
  const [snapshotVersion,setSnapshotVersion]=useState(0);
@@ -248,15 +244,23 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    try{
     const [nextSnapshot,nextRegistry]=await Promise.all([api.snapshot(),api.registry()]);
     if(generation!==loadGeneration.current)return;
-    const displayedProjects=nextSnapshot.projects.map(project=>{
+    const displayedProjects=nextSnapshot.projects.map<DashboardProject>(project=>{
      if(project.archived){goodProjects.current.delete(project.id);return project;}
+     // 모니터 구성이 다른 등록본의 집계를 마지막 확인값으로 쓰지 않습니다.
+     const sourceKey=project.progressMode==='managed'?''
+      :nextRegistry.revision===nextSnapshot.registryRevision?JSON.stringify(nextRegistry.monitors
+       .filter(m=>m.projectId===project.id&&m.enabled&&!m.archived&&(m.kind==='checklist'||m.kind==='structuredStatus'))
+       .map(m=>[m.id,m.kind,m.source])):undefined;
      if(!project.sourceErrors?.length){
-      goodProjects.current.set(project.id,project);
+      if(sourceKey!==undefined)goodProjects.current.set(project.id,{project,sourceKey});
       return project;
      }
-     const good=goodProjects.current.get(project.id);
-     const sameBasis=good?.trackingBasis===project.trackingBasis&&good?.progressBasisId===project.progressBasisId;
-     return good&&sameBasis?{...project,total:good.total,verified:good.verified,reportedComplete:good.reportedComplete,
+     const previous=goodProjects.current.get(project.id);
+     const good=previous?.sourceKey===sourceKey?previous?.project:undefined;
+     const sameBasis=good&&good.root===project.root&&(good.checklistPath??'')===(project.checklistPath??'')
+      &&(good.trackingBasis??'')===(project.trackingBasis??'')&&(good.progressMode??'legacy')===(project.progressMode??'legacy')
+      &&good.progressBasisId===project.progressBasisId&&good.progressBasisVersion===project.progressBasisVersion;
+     return sameBasis?{...project,completionFromLastConfirmed:true,total:good.total,verified:good.verified,reportedComplete:good.reportedComplete,
       inProgress:good.inProgress,blocked:good.blocked,tasks:good.tasks,currentTask:good.currentTask,
       sourceCapturedAt:good.sourceCapturedAt}:project;
     });
