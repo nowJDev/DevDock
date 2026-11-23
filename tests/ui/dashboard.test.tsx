@@ -376,7 +376,7 @@ describe('DevDock dashboard',()=>{
   expect(panel.getByText('2026-02-08')).toHaveAttribute('datetime','2026-02-08');
  });
 
- it('shows the first snapshot and registry when polling and update events overlap a slow read',async()=>{
+ it('shows the first snapshot and registry when an update event overlaps a slow read',async()=>{
   const {api,snapshot,listeners}=fixture();
   const registry=await api.registry();
   vi.mocked(api.registry).mockClear();
@@ -405,7 +405,7 @@ describe('DevDock dashboard',()=>{
   }
  });
 
- it('shows a daily history response that takes longer than the five-second poll',async()=>{
+ it('shows a delayed daily history response',async()=>{
   const {api,snapshot}=fixture();
   snapshot.now=new Date(2026,10,17,0,15).toISOString();
   const point={projectId:'p1',date:'2026-11-17',at:snapshot.now,total:42,verified:4,reportedComplete:3};
@@ -544,7 +544,7 @@ describe('DevDock dashboard',()=>{
  it('keeps the checkout prompt date when the snapshot date changes',async()=>{const {api,snapshot,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});expect(await screen.findByText(/2026-11-17.*퇴근/)).toBeInTheDocument();snapshot.attendance.date='2026-11-18';listeners.get('dashboard-updated')!(null);await user.click(screen.getByRole('button',{name:'오늘은 안 함'}));await waitFor(()=>expect(api.answerCheckout).toHaveBeenCalledWith(false,'2026-11-17'));});
 
  it('retains edit input and base revision after registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'작성 중');changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');});
- it('polls runtime without refreshing charts while retaining an open form and save error',async()=>{
+ it('keeps an open form and save error without refreshing while idle',async()=>{
   const {api}=fixture();
   vi.mocked(api.mutate).mockRejectedValueOnce(new Error('등록할 수 없습니다.'));
   vi.useFakeTimers();
@@ -558,7 +558,7 @@ describe('DevDock dashboard',()=>{
    expect(screen.getByRole('alert')).toHaveTextContent('등록할 수 없습니다.');
    await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
    expect(api.history).toHaveBeenCalledTimes(1);
-   expect(vi.mocked(api.snapshot).mock.calls.length).toBeGreaterThan(1);
+   expect(api.snapshot).toHaveBeenCalledTimes(1);
    expect(screen.getByRole('alert')).toHaveTextContent('등록할 수 없습니다.');
    expect(within(screen.getByRole('dialog')).getByLabelText('이름')).toHaveValue('작성 중인 프로젝트');
   }finally{

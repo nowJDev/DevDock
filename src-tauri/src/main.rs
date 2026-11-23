@@ -138,7 +138,6 @@ fn main() {
                 app.manage(host);
             }
             app.manage(runtime.clone());
-            engine.knowledge().start_document_scheduler();
             tray::setup(app.handle())?;
             listen_restore(app.handle().clone(), restore_event);
             desktop::background(app.handle().clone(), runtime);

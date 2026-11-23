@@ -299,7 +299,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   dashboardLoad.current={result};
   return result;
  },[api]);
- useEffect(()=>{let active=true;void load();const timer=setInterval(()=>{if(!manualRefresh.current)void load();},5000);const cleanup:(()=>void)[]=[];
+ useEffect(()=>{let active=true;void load();const cleanup:(()=>void)[]=[];
   const register=(name:string,callback:(value:unknown)=>void)=>api.subscribe(name,callback).then(fn=>{if(active)cleanup.push(fn);else fn();});
   const openAttendancePrompt=(action:AttendanceAction)=>(value:unknown)=>{
    if(!active||!value||typeof value!=='object'||!('date' in value)||typeof value.date!=='string')return;
@@ -314,7 +314,7 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    register('checkin-prompt',openAttendancePrompt('checkIn')),
    register('checkout-prompt',openAttendancePrompt('checkOut')),
   ]).then(async()=>{if(active)await api.ready?.();}).catch(e=>{if(active){active=false;cleanup.splice(0).forEach(fn=>fn());setSubscriptionError('이벤트 연결에 실패했습니다: '+errorMessage(e));}});
-  return()=>{active=false;loadGeneration.current++;dashboardLoad.current=null;goodProjects.current.clear();clearInterval(timer);cleanup.splice(0).forEach(fn=>fn());};
+  return()=>{active=false;loadGeneration.current++;dashboardLoad.current=null;goodProjects.current.clear();cleanup.splice(0).forEach(fn=>fn());};
  },[api,load]);
  useLayoutEffect(()=>{if(attendancePrompt)declineRef.current?.focus();},[attendancePrompt]);
  useLayoutEffect(()=>{
@@ -661,9 +661,9 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    </section>
    <section className="panel settings-panel">
     <div className="section-heading"><div><h2>시작과 데이터</h2><p>이 컴퓨터의 사용자 설정으로 저장합니다.</p></div><Database size={18}/></div>
-    <label className="toggle-row"><span><strong>Windows 로그인 시 시작</strong><small>트레이에서 시작하고 백그라운드 점검을 유지합니다.</small></span><input type="checkbox" checked={settings.autostartEnabled} disabled={settingsSaving} onChange={e=>setSettings({...settings,autostartEnabled:e.target.checked})}/></label>
+    <label className="toggle-row"><span><strong>Windows 로그인 시 시작</strong><small>트레이에서 시작하고 설정한 출퇴근 알림을 확인합니다.</small></span><input type="checkbox" checked={settings.autostartEnabled} disabled={settingsSaving} onChange={e=>setSettings({...settings,autostartEnabled:e.target.checked})}/></label>
     <label className="field">원시 관측 보존 기간<select value={settings.retentionDays} disabled={settingsSaving} onChange={e=>setSettings({...settings,retentionDays:Number(e.target.value)})}><option value={7}>7일</option><option value={14}>14일</option><option value={30}>30일</option></select></label>
-    <div className="settings-note">기본 다크 테마 · 5초 주기 점검 · 데이터는 로컬에 저장합니다.</div>
+    <div className="settings-note">데몬과 프로젝트 자료는 새로고침할 때 확인합니다.</div>
    </section>
    <div className="settings-footer" aria-busy={settingsSaving}>
     {settingsFeedback&&<p className={settingsFeedback.kind==='saved'?'knowledge-status':'settings-field-error'} role={settingsFeedback.kind==='saved'?'status':'alert'}>{settingsFeedback.message}</p>}

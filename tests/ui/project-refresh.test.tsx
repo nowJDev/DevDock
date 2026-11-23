@@ -17,6 +17,29 @@ function deferred<T>(){
  return {promise,resolve};
 }
 
+it('loads the dashboard once at startup and waits for a manual refresh',async()=>{
+ vi.useFakeTimers();
+ try{
+  const api=dashboardFixture();
+  const {api:knowledge}=knowledgeFixture({execute:async<T,>()=>({sources:[],projects:[]}) as T});
+  const execute=vi.spyOn(knowledge,'execute');
+  await act(async()=>{render(<App api={api} knowledge={knowledge}/>);});
+  expect(api.snapshot).toHaveBeenCalledTimes(1);
+
+  await act(async()=>{await vi.advanceTimersByTimeAsync(15_000);});
+  expect(api.snapshot).toHaveBeenCalledTimes(1);
+  expect(api.refresh).not.toHaveBeenCalled();
+  expect(execute).not.toHaveBeenCalled();
+
+  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));});
+  expect(api.snapshot).toHaveBeenCalledTimes(2);
+  expect(api.refresh).toHaveBeenCalledTimes(1);
+  expect(execute).toHaveBeenCalledWith('refresh_project_sources',{projectId:null});
+ }finally{
+  vi.useRealTimers();
+ }
+});
+
 it('shows progress until project sources finish and starts a new check after completion',async()=>{
  const api=dashboardFixture();
  const scan=deferred<{sources:unknown[]}>();

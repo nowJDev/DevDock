@@ -354,14 +354,23 @@ pub mod desktop {
         Ok(value)
     }
     #[tauri::command]
-    pub async fn get_snapshot(s: State<'_, Runtime>) -> Result<Value, String> {
+    pub async fn get_snapshot(app: AppHandle, s: State<'_, Runtime>) -> Result<Value, String> {
         let r = s.inner().clone();
-        blocking(move || {
+        let snapshot = blocking(move || {
             let mut v = r.engine.snapshot()?;
             v["verificationMode"] = json!(r.safe);
             Ok(v)
         })
-        .await
+        .await?;
+        if let Some(tray) = app.tray_by_id("devdock") {
+            let state = |i: usize| {
+                snapshot["daemons"][i]["activityState"]
+                    .as_str()
+                    .unwrap_or("unknown")
+            };
+            let _ = tray.set_tooltip(Some(format!("DevDock · A: {} · B: {}", state(0), state(1))));
+        }
+        Ok(snapshot)
     }
     #[tauri::command]
     pub async fn get_registry(s: State<'_, Runtime>) -> Result<Value, String> {
@@ -630,39 +639,6 @@ pub mod desktop {
         Ok(())
     }
     pub fn background(app: AppHandle, r: Runtime) {
-        if !r.safe {
-            for id in ["A", "B"] {
-                let engine = r.engine.clone();
-                let updates = app.clone();
-                std::thread::spawn(move || {
-                    let Some(cli) = daemon::locate_cli() else {
-                        return;
-                    };
-                    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-                        return;
-                    };
-                    let source = home.join(if id == "A" { ".codex" } else { ".codex-B" });
-                    let enabled = || {
-                        engine
-                            .registry()
-                            .and_then(|value| super::daemon_sources(&value))
-                            .is_ok_and(|ids| ids.contains(&id))
-                    };
-                    loop {
-                        if enabled() {
-                            daemon::observe_status_stream(&cli, &source, enabled, |params| {
-                                if enabled() && engine.record_event(json!({
-                                    "daemonId":id,"method":"thread/status/changed","params":params,
-                                })).is_ok() {
-                                    changed(&updates);
-                                }
-                            });
-                        }
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                });
-            }
-        }
         let maintenance_engine = r.engine.clone();
         std::thread::spawn(move || {
             super::maintenance_worker(
@@ -678,7 +654,6 @@ pub mod desktop {
         });
         std::thread::spawn(move || loop {
             let tick = std::time::Instant::now();
-            poll(&r, Duration::ZERO);
             if !r.safe {
                 if let Ok(s) = r.engine.evaluate_schedule(&Local::now().to_rfc3339()) {
                     let date = s["date"].as_str().unwrap_or("");
@@ -697,9 +672,6 @@ pub mod desktop {
                         let _ = app.emit("checkin-prompt", json!({"date":date}));
                     }
                     if s["checkoutPrompt"] == true
-                        && r.engine
-                            .snapshot()
-                            .is_ok_and(|snapshot| super::checkout_prompt_allowed(&snapshot, date))
                         && super::claim_ready_prompt(
                             &r.engine,
                             r.safe,
@@ -716,21 +688,6 @@ pub mod desktop {
                     }
                 }
             }
-            if let Ok(snapshot) = r.engine.snapshot() {
-                if let Some(tray) = app.tray_by_id("devdock") {
-                    let state = |i: usize| {
-                        snapshot["daemons"][i]["activityState"]
-                            .as_str()
-                            .unwrap_or("unknown")
-                    };
-                    let _ = tray.set_tooltip(Some(format!(
-                        "DevDock · A: {} · B: {}",
-                        state(0),
-                        state(1)
-                    )));
-                }
-            }
-            changed(&app);
             std::thread::sleep(Duration::from_secs(5).saturating_sub(tick.elapsed()));
         });
     }
