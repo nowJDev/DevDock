@@ -36,22 +36,24 @@ async function renderProjects(overrides: Partial<ProjectProgress>[]) {
 }
 
 describe('프로젝트 완료율', () => {
- it('shows the same completion percentage beside the two-part bar on both lists', async () => {
+ it('shows separate percentages beside the three-part bar on both lists', async () => {
   const {row} = await renderProjects([{
    total: 28, verified: 13, reportedComplete: 7, inProgress: 3, blocked: 1,
    trackingBasis: '팀 체크리스트',
   }]);
   const check = () => {
    const button = row();
-   expect(within(button).getByText('71%')).toBeVisible();
+   expect(within(button).getByText('71%').parentElement).toHaveTextContent('완료 71%');
+   expect(within(button).getByText('10%').parentElement).toHaveTextContent('진행중 10%');
    expect(within(button).getByText('완료 20 / 28개')).toBeVisible();
    expect(within(button).getByText('진행 중 3')).toBeVisible();
    expect(within(button).getByText('막힘 1')).toBeVisible();
-   expect(button).toHaveAccessibleDescription(/완료율 71%, 전체 28개 중 20개 완료, 검증 완료 13개/);
+   expect(button).toHaveAccessibleDescription(/완료율 71%, 진행 중 10%, 전체 28개 중 20개 완료, 검증 완료 13개/);
    const segments = [...button.querySelectorAll<HTMLElement>('.progress-track > span')];
    expect(segments.map(segment => parseFloat(segment.style.width))).toEqual([
-    expect.closeTo(46.43, 2), 25,
+    expect.closeTo(46.43, 2), 25, expect.closeTo(10.71, 2),
    ]);
+   expect(segments[2].style.backgroundColor).toBe('rgb(90, 210, 160)');
   };
   check();
   await userEvent.setup().click(screen.getByRole('button', {name: '전체 보기'}));
@@ -69,11 +71,16 @@ describe('프로젝트 완료율', () => {
    {total: 4, verified: 3, reportedComplete: 3},
    {total: 9007199254740944, verified: 9007199254740944},
    {total: 9007199254740990, verified: 9007199254740989},
+   {total: 4, verified: 3, inProgress: 2},
+   {total: 300, inProgress: 1},
   ]);
-  const labels = ['0%', '<1%', '29%', '99%', '100%', '—', '—', '100%', '99%'];
+  const labels = ['0%', '<1%', '29%', '99%', '100%', '—', '—', '100%', '99%', '—', '<1%'];
   labels.forEach((label, index) => expect(within(row(index + 1)).getByText(label)).toBeVisible());
   expect(within(row(6)).getByText('집계할 작업 없음')).toBeVisible();
   expect(within(row(7)).getByText('집계 확인 필요')).toBeVisible();
+  expect(within(row(1)).getByText('18%').parentElement).toHaveTextContent('진행중 18%');
+  expect(within(row(10)).getByText('집계 확인 필요')).toBeVisible();
+  expect(within(row(11)).getByText('<1%').parentElement).toHaveTextContent('진행중 <1%');
  });
 
  it('changes the bar segments when verification is added and updates the total after a basis change', async () => {
