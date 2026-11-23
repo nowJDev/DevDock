@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     hash::{Hash, Hasher},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -28,6 +28,13 @@ fn required<'a>(v: &'a Value, k: &str) -> R<&'a str> {
 }
 fn now() -> String {
     Local::now().to_rfc3339()
+}
+fn read_material(path: &Path) -> std::io::Result<(String, Option<DateTime<Utc>>)> {
+    let mut file = fs::File::open(path)?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)?;
+    let modified = file.metadata().and_then(|meta| meta.modified()).ok();
+    Ok((contents, modified.map(DateTime::<Utc>::from)))
 }
 #[derive(Clone)]
 pub struct Engine {
@@ -1047,6 +1054,7 @@ impl Engine {
             .unwrap_or_default();
         let mut monitor_statuses = serde_json::Map::new();
         let mut project_source_errors = HashMap::<&str, Vec<String>>::new();
+        let mut status_file_times = HashMap::new();
         let collection_time = Local::now();
         let collection_date = collection_time.date_naive().to_string();
         // 고정 정밀도의 UTC 시각은 오프셋이 바뀌어도 SQLite에서 정확히 비교할 수 있다.
@@ -1086,18 +1094,22 @@ impl Engine {
                     } else {
                         PathBuf::from(p["root"].as_str().unwrap_or("")).join(path)
                     };
-                    fs::read_to_string(path).map_err(err)
+                    read_material(&path).map_err(err)
                 })
-                .and_then(|s| serde_json::from_str::<Value>(&s).map_err(err))
-                .and_then(|v| {
+                .and_then(|(text, modified)| {
+                    serde_json::from_str::<Value>(&text)
+                        .map(|v| (v, modified))
+                        .map_err(err)
+                })
+                .and_then(|(v, modified)| {
                     Self::validate_status(&v)?;
                     if v["projectId"] != m["projectId"] {
                         return Err("monitor project mismatch".into());
                     }
-                    Ok(v)
+                    Ok((v, modified))
                 });
             match result {
-                Ok(v) => {
+                Ok((v, modified)) => {
                     let metric = v["metrics"].as_array().and_then(|a| a.first());
                     let checked = now();
                     monitor_statuses.insert(mid.into(),json!({"state":metric.and_then(|m|m["state"].as_str()).unwrap_or("healthy"),"value":metric.map(|m|&m["value"]),"unit":metric.map(|m|&m["unit"]),"reason":"","checkedAt":checked}));
@@ -1109,7 +1121,9 @@ impl Engine {
                         )
                         .map_err(err)?;
                     }
-                    statuses.insert(v["projectId"].as_str().unwrap().to_owned(), v);
+                    let project_id = v["projectId"].as_str().unwrap().to_owned();
+                    status_file_times.insert(project_id.clone(), modified);
+                    statuses.insert(project_id, v);
                 }
                 Err(_) => {
                     let reason = "상태 파일을 읽거나 검증하지 못했습니다.";
@@ -1174,6 +1188,16 @@ impl Engine {
                 out["progressMode"] = json!("managed");
                 out["sourceFreshness"] = view["sourceFreshness"].clone();
                 out["sourceCapturedAt"] = view["sourceCheckedAt"].clone();
+                // 활성 기준에 연결된 버전은 원본을 다시 스캔해도 기록 시각이 유지된다.
+                let updated_at: Option<String> = c.query_row(
+                    "SELECT captured_at FROM document_versions
+                     WHERE version_id IN (SELECT value FROM json_each(?1))
+                       AND julianday(captured_at) IS NOT NULL
+                     ORDER BY julianday(captured_at) DESC LIMIT 1",
+                    [view["basis"]["sourceVersionIds"].to_string()],
+                    |row| row.get(0),
+                ).optional().map_err(err)?;
+                out["updatedAt"] = json!(updated_at);
                 out["sourceErrors"] = json!([]);
                 out["currentTask"] = json!(view["basis"]["tasks"]
                     .as_array()
@@ -1186,6 +1210,7 @@ impl Engine {
                 continue;
             }
             let status = statuses.get(id);
+            let mut updated_at = status_file_times.get(id).copied().flatten();
             let registered = reg["tasks"].as_array().unwrap();
             let tombstones = registered
                 .iter()
@@ -1224,7 +1249,7 @@ impl Engine {
                     if !seen_paths.insert(canonical.clone()) {
                         return Ok(None);
                     }
-                    fs::read_to_string(canonical).map(Some)
+                    read_material(&canonical).map(Some)
                 });
                 match result {
                     Err(_) => {
@@ -1237,7 +1262,8 @@ impl Engine {
                         if let Some(mid) = mid {
                             monitor_statuses.insert(mid,json!({"state":"healthy","value":null,"unit":null,"reason":"","checkedAt":checked}));
                         }
-                        let Some(text) = text else { continue };
+                        let Some((text, modified)) = text else { continue };
+                        updated_at = updated_at.max(modified);
                         content.push_str(&text);
                         let mut source_hash = std::collections::hash_map::DefaultHasher::new();
                         text.hash(&mut source_hash);
@@ -1361,6 +1387,7 @@ impl Engine {
                 .filter(|t| t["state"] == "reportedComplete" && t["verified"] != true)
                 .count();
             let mut out = p.clone();
+            let description = out.as_object_mut().and_then(|p| p.remove("description"));
             out["total"] = json!(total);
             out["verified"] = json!(verified);
             out["reportedComplete"] = json!(reported);
@@ -1407,6 +1434,15 @@ impl Engine {
                     }
                 }
                 tx.commit().map_err(err)?;
+            }
+            // 소개와 파일 시각은 표시용 필드이며 진행 이력의 지문에 포함하지 않는다.
+            if let Some(description) = description {
+                out["description"] = description;
+            }
+            if valid {
+                out["updatedAt"] = updated_at
+                    .map(|at| json!(at.to_rfc3339_opts(SecondsFormat::Secs, true)))
+                    .unwrap_or_else(|| p["sourceCapturedAt"].clone());
             }
             projects.push(out);
         }

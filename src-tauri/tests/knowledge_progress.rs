@@ -171,6 +171,7 @@ fn evidence_revision_expires_and_unapplied_source_never_creates_observation() {
         1
     );
     scan();
+    assert_eq!(e.snapshot().unwrap()["projects"][0]["updatedAt"], doc["capturedAt"]);
     let c = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
     let original: String = c
         .query_row("SELECT payload FROM project_progress_points", [], |r| {
@@ -198,6 +199,7 @@ fn evidence_revision_expires_and_unapplied_source_never_creates_observation() {
         k.get_project_progress("p", Some("dev")).unwrap()["sourceFreshness"],
         "unappliedChange"
     );
+    assert_eq!(e.snapshot().unwrap()["projects"][0]["updatedAt"], doc["capturedAt"]);
     assert_eq!(
         c.query_row("SELECT payload FROM project_progress_points", [], |r| {
             r.get::<_, String>(0)

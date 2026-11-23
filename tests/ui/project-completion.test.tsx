@@ -94,8 +94,9 @@ describe('프로젝트 완료율', () => {
   expect(within(row()).getByText('검증 완료 2')).toBeVisible();
   expect(row().querySelector('.progress-track > span')).toHaveStyle({width: '50%'});
   await update({total: 5, verified: 1, progressBasisId: 'uat', trackingBasis: '실기 확인표'});
-  expect(within(row()).getByText('실기 확인표')).toBeVisible();
   expect(within(row()).getByText('20%')).toBeVisible();
+  await userEvent.setup().click(screen.getByRole('button',{name:'전체 보기'}));
+  expect(within(row()).getByText('실기 확인표')).toBeVisible();
  });
 
  it('retains only a matching confirmed value through a read error and clears it on recovery', async () => {
@@ -126,7 +127,7 @@ describe('프로젝트 완료율', () => {
   expect(within(row()).getByText('마지막 확인값')).toBeVisible();
   await update(failed, [{...monitor, projectId: 'progress-0'}]);
   expect(within(row()).getByText('—')).toBeVisible();
-  expect(row()).toHaveAccessibleDescription('자료 확인 실패');
+  expect(row()).toHaveAccessibleDescription(/자료 확인 실패$/);
  });
 
  it('shows the applied managed percentage while the source is stale or has unapplied changes', async () => {
