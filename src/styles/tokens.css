@@ -46,7 +46,7 @@ nav button svg,.metrics svg,.project-row-end svg,.section-heading>svg{flex:none}
 .operations-summary-item>svg{color:var(--accent);flex:none}
 .operations-summary-item strong{font-size:12px;font-weight:600;min-width:0;overflow-wrap:anywhere}
 .operations-summary-times{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-.project-row[aria-expanded="true"]{background:#263954;box-shadow:inset 3px 0 var(--accent)}
+.project-row[aria-expanded="true"],.project-row[aria-pressed="true"]{background:#263954;box-shadow:inset 3px 0 var(--accent)}
 #project-detail-title{scroll-margin-block-start:18px}
 #project-detail-title:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:2px}
 .daily-controls{display:flex;align-items:center;gap:8px;flex:0 1 46%}

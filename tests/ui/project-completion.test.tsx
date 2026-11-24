@@ -23,8 +23,8 @@ async function renderProjects(overrides: Partial<ProjectProgress>[]) {
  };
  const knowledge = knowledgeFixture().api;
  render(<App api={api} knowledge={knowledge}/>);
- const row = (index = 1) => screen.getByRole('button', {name: '진행 프로젝트 ' + index + ' 상세 열기'});
- await screen.findByRole('button', {name: '진행 프로젝트 1 상세 열기'});
+ const row = (index = 1, action = '일별 진행현황 보기') => screen.getByRole('button', {name: '진행 프로젝트 ' + index + ' ' + action});
+ await screen.findByRole('button', {name: '진행 프로젝트 1 일별 진행현황 보기'});
  return {
   row,
   async update(changes: Partial<ProjectProgress>, monitors?: Monitor[]) {
@@ -41,8 +41,7 @@ describe('프로젝트 완료율', () => {
    total: 28, verified: 13, reportedComplete: 7, inProgress: 3, blocked: 1,
    trackingBasis: '팀 체크리스트',
   }]);
-  const check = () => {
-   const button = row();
+  const check = (button: HTMLElement) => {
    expect(within(button).getByText('71%').parentElement).toHaveTextContent('완료 71%');
    expect(within(button).getByText('10%').parentElement).toHaveTextContent('진행중 10%');
    expect(within(button).getByText('완료 20 / 28개')).toBeVisible();
@@ -55,9 +54,9 @@ describe('프로젝트 완료율', () => {
    ]);
    expect(segments[2].style.backgroundColor).toBe('rgb(90, 210, 160)');
   };
-  check();
+  check(row());
   await userEvent.setup().click(screen.getByRole('button', {name: '전체 보기'}));
-  check();
+  check(row(1, '상세 열기'));
  });
 
  it('distinguishes empty and inconsistent counts from real completion values', async () => {
@@ -96,7 +95,7 @@ describe('프로젝트 완료율', () => {
   await update({total: 5, verified: 1, progressBasisId: 'uat', trackingBasis: '실기 확인표'});
   expect(within(row()).getByText('20%')).toBeVisible();
   await userEvent.setup().click(screen.getByRole('button',{name:'전체 보기'}));
-  expect(within(row()).getByText('실기 확인표')).toBeVisible();
+  expect(within(row(1, '상세 열기')).getByText('실기 확인표')).toBeVisible();
  });
 
  it('retains only a matching confirmed value through a read error and clears it on recovery', async () => {

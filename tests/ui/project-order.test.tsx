@@ -44,7 +44,7 @@ it('saves the whole project order despite filtering and keeps the selected chart
   expect(within(list).getAllByRole('button',{name:/상세 열기/})[0]).toHaveAccessibleName(second.name+' 상세 열기');
   await user.click(screen.getByRole('button',{name:'개요'}));
   const overview=screen.getByRole('region',{name:'프로젝트 진행상황'});
-  expect(within(overview).getAllByRole('button',{name:/상세 열기/})[0]).toHaveAccessibleName(second.name+' 상세 열기');
+  expect(within(overview).getAllByRole('button',{name:/일별 진행현황 보기/})[0]).toHaveAccessibleName(second.name+' 일별 진행현황 보기');
   const chart=screen.getByLabelText('진행현황 프로젝트');
   expect(within(chart).getAllByRole('option').map(option=>option.textContent)).toEqual([second.name,first.name]);
   expect(chart).toHaveValue(first.id);

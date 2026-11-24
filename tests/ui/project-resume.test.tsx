@@ -56,7 +56,8 @@ it('selects the request for manual copying from project detail when clipboard ac
  try{
   const {api:knowledge}=knowledgeFixture({execute:async()=>{throw new Error('unavailable');}});
   render(<App api={dashboardFixture()} knowledge={knowledge}/>);
-  await user.click(await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'}));
+  await user.click(await screen.findByRole('button',{name:'전체 보기'}));
+  await user.click(screen.getByRole('button',{name:'샘플 프로젝트 상세 열기'}));
   const detail=await screen.findByRole('region',{name:'샘플 프로젝트'});
   await user.click(within(detail).getByRole('button',{name:'샘플 프로젝트 이어서 작업'}));
   const dialog=screen.getByRole('dialog',{name:'이어서 작업 · 샘플 프로젝트'});

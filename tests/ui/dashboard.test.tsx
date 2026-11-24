@@ -31,7 +31,7 @@ describe('DevDock dashboard',()=>{
   Object.assign(project,{description:'작업 현황을 모아 보는 대시보드',updatedAt:'2026-11-20T10:00:00+09:00',trackingBasis:'공식 작업 원장',sourceCapturedAt:'2026-11-17T08:10:00+09:00',verified:0});
   const user=userEvent.setup();
   render(<App api={api}/>);
-  const row=await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  const row=await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(within(row).getByText('작업 현황을 모아 보는 대시보드')).toBeVisible();
   expect(within(row).getByText('마지막 업데이트:')).toBeVisible();
   expect(within(row).getByText('(3일 2시간 48분 전)')).toBeVisible();
@@ -59,10 +59,10 @@ describe('DevDock dashboard',()=>{
    {...sample,id:'future',name:'시계 차이',updatedAt:'2026-11-23T12:49:00+09:00'},
   ];
   render(<App api={api}/>);
-  const recent=await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  const recent=await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(within(recent).getByText('(방금 전)')).toBeVisible();
   for(const name of ['날짜만 기록','시계 차이']){
-   const row=screen.getByRole('button',{name:name+' 상세 열기'});
+   const row=screen.getByRole('button',{name:name+' 일별 진행현황 보기'});
    expect(row.querySelector('time')).not.toBeNull();
    expect(row.querySelector('.project-overview-elapsed')).toBeNull();
   }
@@ -71,7 +71,7 @@ describe('DevDock dashboard',()=>{
   const {api,snapshot}=fixture();
   snapshot.projects[0].sourceCapturedAt='2026-11-17T08:10:00+09:00';
   render(<App api={api}/>);
-  const row=await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  const row=await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(within(row).getByText('프로젝트 소개 미등록')).toBeVisible();
   expect(within(row).getByText('미확인')).toBeVisible();
   expect(row.querySelector('time')).toBeNull();
@@ -104,7 +104,8 @@ describe('DevDock dashboard',()=>{
   const {api,listeners}=fixture();
   const user=userEvent.setup();
   render(<App api={api}/>);
-  await user.click(await screen.findByRole('button',{name:'DevDock 상세 열기'}));
+  await user.click(await screen.findByRole('button',{name:'전체 보기'}));
+  await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));
   const detail=screen.getByRole('region',{name:'DevDock'});
   const heading=within(detail).getByRole('heading',{name:'DevDock'});
   const row=screen.getByRole('button',{name:'DevDock 상세 열기'});
@@ -127,14 +128,14 @@ describe('DevDock dashboard',()=>{
  });
  it('separates reported completion from verified completion',async()=>{
   const {api}=fixture();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(screen.getByText('검증 완료 2')).toBeInTheDocument();
   expect(screen.getByText('완료 보고 1')).toBeInTheDocument();
   expect(screen.getByText('완료 3 / 5개')).toBeInTheDocument();
  });
  it('removes a monitor without removing its project',async()=>{
   const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await user.click(screen.getByRole('button',{name:'모니터링'}));
   expect(await screen.findByText('빌드 결과')).toBeInTheDocument();
   await user.click(screen.getByRole('button',{name:'빌드 결과 제거'}));
@@ -145,7 +146,7 @@ describe('DevDock dashboard',()=>{
  });
  it('defaults the checkout prompt to declining and never records on Enter',async()=>{
   const {api,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await waitFor(()=>expect(listeners.has('checkout-prompt')).toBe(true));
   listeners.get('checkout-prompt')!({date:'2026-11-17'});
   const decline=await screen.findByRole('button',{name:'오늘은 안 함'});
@@ -156,7 +157,7 @@ describe('DevDock dashboard',()=>{
  });
  it('executes check-in only after confirming the event date',async()=>{
   const {api,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await act(async()=>listeners.get('checkin-prompt')?.({date:'2026-11-17'}));
   const dialog=await screen.findByRole('dialog',{name:/스마트원 출근/});
   expect(api.answerCheckin).not.toHaveBeenCalled();
@@ -168,7 +169,7 @@ describe('DevDock dashboard',()=>{
  });
  it('defaults the check-in prompt to declining on Enter',async()=>{
   const {api,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await act(async()=>listeners.get('checkin-prompt')?.({date:'2026-11-17'}));
   const dialog=await screen.findByRole('dialog',{name:/스마트원 출근/});
   const decline=within(dialog).getByRole('button',{name:'오늘은 안 함'});
@@ -181,7 +182,7 @@ describe('DevDock dashboard',()=>{
   const {api,listeners}=fixture();const user=userEvent.setup();
   api.answerCheckin=vi.fn(async()=>({expired:true,date:'2026-11-17',answer:false}));
   render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await act(async()=>listeners.get('checkin-prompt')?.({date:'2026-11-17'}));
   const dialog=await screen.findByRole('dialog',{name:/스마트원 출근/});
   await user.click(within(dialog).getByRole('button',{name:'실행'}));
@@ -190,7 +191,7 @@ describe('DevDock dashboard',()=>{
  });
  it('queues distinct check-in and checkout prompts and dismisses them in order',async()=>{
   const {api,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await act(async()=>{
    listeners.get('checkin-prompt')?.({date:'2026-11-17'});
    listeners.get('checkout-prompt')?.({date:'2026-11-17'});
@@ -225,7 +226,7 @@ describe('DevDock dashboard',()=>{
    listeners.get('checkin-prompt')?.({date:'2026-11-17'});
   });
   render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(api.ready).not.toHaveBeenCalled();
   release();
   expect(await screen.findByRole('dialog',{name:/스마트원 출근/})).toBeInTheDocument();
@@ -293,6 +294,8 @@ describe('DevDock dashboard',()=>{
   expect(project).toHaveValue('p1');
   await waitFor(()=>expect(api.history).toHaveBeenCalledExactlyOnceWith('p1',168));
   await user.selectOptions(project,'p2');
+  expect(screen.getByRole('button',{name:'보안 점검과 운영 준비 현황 일별 진행현황 보기',pressed:true})).toBeVisible();
+  expect(screen.getByRole('button',{name:'DevDock 일별 진행현황 보기',pressed:false})).toBeVisible();
   await waitFor(()=>expect(api.history).toHaveBeenLastCalledWith('p2',168));
   await user.selectOptions(within(panel).getByRole('combobox',{name:'진행현황 기간'}),'30');
   await waitFor(()=>expect(api.history).toHaveBeenLastCalledWith('p2',720));
@@ -397,7 +400,7 @@ describe('DevDock dashboard',()=>{
    expect(api.snapshot).toHaveBeenCalledTimes(1);
    expect(api.registry).toHaveBeenCalledTimes(1);
    await act(async()=>{resolveSnapshot(snapshot);resolveRegistry(registry);});
-   expect(screen.getByRole('button',{name:'DevDock 상세 열기'})).toBeInTheDocument();
+   expect(screen.getByRole('button',{name:'DevDock 일별 진행현황 보기'})).toBeInTheDocument();
    fireEvent.click(screen.getByRole('button',{name:'모니터링'}));
    expect(screen.getByText('빌드 결과')).toBeInTheDocument();
   }finally{
@@ -431,7 +434,7 @@ describe('DevDock dashboard',()=>{
   }
  });
 
- it('ignores daily results from a previous project and a previous period',async()=>{
+ it('switches daily history from an overview row and ignores stale results',async()=>{
   const {api,snapshot}=fixture();
   snapshot.now=new Date(2026,10,17,0,15).toISOString();
   snapshot.projects.push({...snapshot.projects[0],id:'p2',name:'다른 프로젝트'});
@@ -444,7 +447,13 @@ describe('DevDock dashboard',()=>{
    .mockResolvedValue(history('p2',42));
   const user=userEvent.setup();render(<App api={api}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
-  await user.selectOptions(panel.getByRole('combobox',{name:'진행현황 프로젝트'}),'p2');
+  const rows=within(screen.getByRole('region',{name:'프로젝트 진행상황'}));
+  const other=rows.getByText('다른 프로젝트',{selector:'strong'});
+  await user.click(other);
+  expect(screen.getByRole('heading',{name:'워크스페이스 개요'})).toBeVisible();
+  expect(rows.getByRole('button',{name:'다른 프로젝트 일별 진행현황 보기',pressed:true})).toHaveFocus();
+  expect(rows.getByRole('button',{name:'DevDock 일별 진행현황 보기',pressed:false})).toBeVisible();
+  expect(panel.getByRole('combobox',{name:'진행현황 프로젝트'})).toHaveValue('p2');
   await user.selectOptions(panel.getByRole('combobox',{name:'진행현황 기간'}),'30');
   await user.click(await panel.findByText('일별 데이터 표'));
   const table=within(panel.getByRole('table'));
@@ -475,7 +484,7 @@ describe('DevDock dashboard',()=>{
   const {api,snapshot}=fixture();
   snapshot.monitorStatuses={m1:{state:'unknown',value:null,unit:null,reason:'상태 파일을 읽지 못했습니다.',checkedAt:snapshot.now}};
   const user=userEvent.setup();render(<App api={api}/>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   await user.click(screen.getByRole('button',{name:'모니터링'}));
   expect(screen.getByText('사용 중')).toBeInTheDocument();
   expect(screen.getByText('확인 불가')).toBeInTheDocument();
@@ -498,7 +507,7 @@ describe('DevDock dashboard',()=>{
 
  it('traps modal focus and restores the opener after Escape or closing',async()=>{
   const {api}=fixture();const user=userEvent.setup();render(<StrictMode><App api={api}/></StrictMode>);
-  await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   const opener=screen.getByRole('button',{name:'프로젝트 연결'});
   await user.click(opener);
   const dialog=screen.getByRole('dialog');
@@ -516,15 +525,15 @@ describe('DevDock dashboard',()=>{
   expect(opener).toHaveFocus();
  });
  it('displays selected project progress history with denominator changes',async()=>{
-  const {api}=fixture();api.history=async(id)=>({monitorId:id,points:[],progress:id==='p1'?[ {at:'2026-11-17T00:00:00Z',projectId:'p1',total:5,verified:2,reportedComplete:1},{at:'2026-11-17T01:00:00Z',projectId:'p1',total:6,verified:3,reportedComplete:2},{at:'2026-11-17T01:00:00Z',projectId:'other',total:99,verified:99,reportedComplete:0}]:[]});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));expect(await screen.findByText('전체 작업 6')).toBeInTheDocument();expect(screen.getByText(/전체 작업 수 변경/)).toBeInTheDocument();expect(screen.getByRole('img',{name:'프로젝트 진행 추이 차트'})).toBeInTheDocument();
+  const {api}=fixture();api.history=async(id)=>({monitorId:id,points:[],progress:id==='p1'?[ {at:'2026-11-17T00:00:00Z',projectId:'p1',total:5,verified:2,reportedComplete:1},{at:'2026-11-17T01:00:00Z',projectId:'p1',total:6,verified:3,reportedComplete:2},{at:'2026-11-17T01:00:00Z',projectId:'other',total:99,verified:99,reportedComplete:0}]:[]});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));expect(await screen.findByText('전체 작업 6')).toBeInTheDocument();expect(screen.getByText(/전체 작업 수 변경/)).toBeInTheDocument();expect(screen.getByRole('img',{name:'프로젝트 진행 추이 차트'})).toBeInTheDocument();
  });
  it('shows verification mode clearly',async()=>{const {api,snapshot}=fixture();snapshot.verificationMode=true;render(<App api={api}/>);expect(await screen.findByText(/검증 모드/)).toBeInTheDocument();});
 
  it('edits and removes a project while preserving the original',async()=>{
- const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'변경 프로젝트');await user.type(screen.getByLabelText('프로젝트 소개'),'팀 작업 현황 대시보드');await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByText('변경 프로젝트',{selector:'h2'})).toBeInTheDocument();expect(api.mutate).toHaveBeenCalledWith({entity:'project',action:'upsert',value:{id:'p1',name:'변경 프로젝트',root:'D:/work/DevDock',checklistPath:'',description:'팀 작업 현황 대시보드'}},1);await user.click(screen.getByRole('button',{name:'프로젝트 제거'}));expect(screen.getByText(/원본 파일과 프로젝트는 보존/)).toBeInTheDocument();await user.click(screen.getByRole('button',{name:'목록에서 제거'}));await waitFor(()=>expect(screen.queryByText('변경 프로젝트')).not.toBeInTheDocument());expect(api.mutate).toHaveBeenCalledWith({entity:'project',action:'remove',id:'p1'},2);
+ const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'변경 프로젝트');await user.type(screen.getByLabelText('프로젝트 소개'),'팀 작업 현황 대시보드');await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByText('변경 프로젝트',{selector:'h2'})).toBeInTheDocument();expect(api.mutate).toHaveBeenCalledWith({entity:'project',action:'upsert',value:{id:'p1',name:'변경 프로젝트',root:'D:/work/DevDock',checklistPath:'',description:'팀 작업 현황 대시보드'}},1);await user.click(screen.getByRole('button',{name:'프로젝트 제거'}));expect(screen.getByText(/원본 파일과 프로젝트는 보존/)).toBeInTheDocument();await user.click(screen.getByRole('button',{name:'목록에서 제거'}));await waitFor(()=>expect(screen.queryByText('변경 프로젝트')).not.toBeInTheDocument());expect(api.mutate).toHaveBeenCalledWith({entity:'project',action:'remove',id:'p1'},2);
  });
- it('edits an existing monitor',async()=>{const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:'모니터링'}));await user.click(screen.getByRole('button',{name:'빌드 결과 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'테스트 결과');await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByText('테스트 결과')).toBeInTheDocument();expect(api.mutate).toHaveBeenCalledWith({entity:'monitor',action:'upsert',value:{id:'m1',name:'테스트 결과',kind:'structuredStatus',source:'status.json',projectId:'p1',enabled:true}},1);});
- it('refreshes and closes the selected project with snapshots',async()=>{const {api,snapshot,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));snapshot.projects=[{...snapshot.projects[0],verified:4}];listeners.get('dashboard-updated')!(null);expect(await screen.findByText('검증 완료 4',{selector:'span.good-text'})).toBeInTheDocument();snapshot.projects=[];listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(screen.queryByRole('button',{name:'상세 닫기'})).not.toBeInTheDocument());});
+ it('edits an existing monitor',async()=>{const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:'모니터링'}));await user.click(screen.getByRole('button',{name:'빌드 결과 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'테스트 결과');await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByText('테스트 결과')).toBeInTheDocument();expect(api.mutate).toHaveBeenCalledWith({entity:'monitor',action:'upsert',value:{id:'m1',name:'테스트 결과',kind:'structuredStatus',source:'status.json',projectId:'p1',enabled:true}},1);});
+ it('refreshes and closes the selected project with snapshots',async()=>{const {api,snapshot,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));snapshot.projects=[{...snapshot.projects[0],verified:4}];listeners.get('dashboard-updated')!(null);expect(await screen.findByText('검증 완료 4',{selector:'span.good-text'})).toBeInTheDocument();snapshot.projects=[];listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(screen.queryByRole('button',{name:'상세 닫기'})).not.toBeInTheDocument());});
 
  it('shows stale daemon and last known state separately',async()=>{const {api,snapshot}=fixture();Object.assign(snapshot.daemons[0],{freshness:'stale',transportState:'unknown',activityState:'unknown',lastKnown:{transportState:'healthy',activityState:'working'}});render(<App api={api}/>);expect(await screen.findByText(/오래된 관측/)).toBeInTheDocument();expect(screen.getByText(/마지막 관측.*응답 정상.*요청 처리 중/)).toBeInTheDocument();expect(screen.getByText(/화면 갱신/)).toBeInTheDocument();});
  it('shows the latest execution result separately from unconfirmed server state',async()=>{
@@ -539,11 +548,11 @@ describe('DevDock dashboard',()=>{
   await user.click(screen.getByText('근태 실행 이력'));
   expect(screen.getByText(/UNCERTAIN/)).toBeVisible();
  });
- it('displays task verification evidence and source errors',async()=>{const {api,snapshot}=fixture();Object.assign(snapshot.projects[0],{sourceErrors:['체크리스트 읽기 실패'],total:1,verified:1,reportedComplete:0,tasks:[{id:'t',projectId:'p1',title:'테스트 작업',state:'reportedComplete',revision:'1',verified:true,verificationEvidence:[{id:'e',kind:'test',success:true,subjectRevision:'1',reference:'test.log',verifiedAt:'2026-11-17T00:00:00Z'}]}]});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));expect(screen.getByText('테스트 작업')).toBeInTheDocument();expect(screen.getByText(/test.log/)).toBeInTheDocument();expect(screen.getByText(/체크리스트 읽기 실패/)).toBeInTheDocument();expect(screen.getAllByText('완료 보고 0').length).toBeGreaterThan(0);});
- it('shows monitor observation and restricts daemon source',async()=>{const {api,snapshot}=fixture();Object.assign(snapshot,{monitorStatuses:{m1:{state:'failed',value:7,unit:'건',reason:'수집 실패',checkedAt:'2026-11-17T00:00:00Z'}}});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:'모니터링'}));expect(screen.getByText(/수집 실패/)).toBeInTheDocument();await user.click(screen.getByRole('button',{name:'항목 추가'}));await user.selectOptions(screen.getByLabelText('종류'),'daemon');expect(screen.getByLabelText('데몬 대상')).toBeInTheDocument();});
- it('keeps the checkout prompt date when the snapshot date changes',async()=>{const {api,snapshot,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});expect(await screen.findByText(/2026-11-17.*퇴근/)).toBeInTheDocument();snapshot.attendance.date='2026-11-18';listeners.get('dashboard-updated')!(null);await user.click(screen.getByRole('button',{name:'오늘은 안 함'}));await waitFor(()=>expect(api.answerCheckout).toHaveBeenCalledWith(false,'2026-11-17'));});
+ it('displays task verification evidence and source errors',async()=>{const {api,snapshot}=fixture();Object.assign(snapshot.projects[0],{sourceErrors:['체크리스트 읽기 실패'],total:1,verified:1,reportedComplete:0,tasks:[{id:'t',projectId:'p1',title:'테스트 작업',state:'reportedComplete',revision:'1',verified:true,verificationEvidence:[{id:'e',kind:'test',success:true,subjectRevision:'1',reference:'test.log',verifiedAt:'2026-11-17T00:00:00Z'}]}]});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));expect(screen.getByText('테스트 작업')).toBeInTheDocument();expect(screen.getByText(/test.log/)).toBeInTheDocument();expect(screen.getByText(/체크리스트 읽기 실패/)).toBeInTheDocument();expect(screen.getAllByText('완료 보고 0').length).toBeGreaterThan(0);});
+ it('shows monitor observation and restricts daemon source',async()=>{const {api,snapshot}=fixture();Object.assign(snapshot,{monitorStatuses:{m1:{state:'failed',value:7,unit:'건',reason:'수집 실패',checkedAt:'2026-11-17T00:00:00Z'}}});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:'모니터링'}));expect(screen.getByText(/수집 실패/)).toBeInTheDocument();await user.click(screen.getByRole('button',{name:'항목 추가'}));await user.selectOptions(screen.getByLabelText('종류'),'daemon');expect(screen.getByLabelText('데몬 대상')).toBeInTheDocument();});
+ it('keeps the checkout prompt date when the snapshot date changes',async()=>{const {api,snapshot,listeners}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});expect(await screen.findByText(/2026-11-17.*퇴근/)).toBeInTheDocument();snapshot.attendance.date='2026-11-18';listeners.get('dashboard-updated')!(null);await user.click(screen.getByRole('button',{name:'오늘은 안 함'}));await waitFor(()=>expect(api.answerCheckout).toHaveBeenCalledWith(false,'2026-11-17'));});
 
- it('retains edit input and base revision after registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'작성 중');changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');});
+ it('retains edit input and base revision after registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'작성 중');changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');});
  it('keeps an open form and save error without refreshing while idle',async()=>{
   const {api}=fixture();
   vi.mocked(api.mutate).mockRejectedValueOnce(new Error('등록할 수 없습니다.'));
@@ -565,9 +574,9 @@ describe('DevDock dashboard',()=>{
    vi.useRealTimers();
   }
  });
- it('saves settings once with the original revision and preserves conflicting edits',async()=>{const {api,snapshot,listeners}=fixture();Object.assign(snapshot.settings,{revision:1});api.saveSettings=vi.fn(async s=>{if(s.revision!==snapshot.settings.revision)throw new Error('revision conflict');return {...s,revision:s.revision+1};});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getAllByRole('button',{name:'설정'})[0]);await user.selectOptions(screen.getByLabelText('원시 관측 보존 기간'),'14');snapshot.settings={...snapshot.settings,revision:2,attendanceEnabled:false};listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.snapshot).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'설정 저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('14');expect(api.setAutostart).not.toHaveBeenCalled();await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('14');await user.click(screen.getByRole('button',{name:'최신 설정 불러오기'}));expect(screen.queryByRole('alert')).not.toBeInTheDocument();expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('7');expect(screen.getByLabelText(/출근·퇴근 확인 알림/)).not.toBeChecked();await user.click(screen.getByRole('button',{name:'설정 저장'}));await waitFor(()=>expect(api.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({revision:2,attendanceEnabled:false})));});
+ it('saves settings once with the original revision and preserves conflicting edits',async()=>{const {api,snapshot,listeners}=fixture();Object.assign(snapshot.settings,{revision:1});api.saveSettings=vi.fn(async s=>{if(s.revision!==snapshot.settings.revision)throw new Error('revision conflict');return {...s,revision:s.revision+1};});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getAllByRole('button',{name:'설정'})[0]);await user.selectOptions(screen.getByLabelText('원시 관측 보존 기간'),'14');snapshot.settings={...snapshot.settings,revision:2,attendanceEnabled:false};listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.snapshot).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'설정 저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('14');expect(api.setAutostart).not.toHaveBeenCalled();await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('14');await user.click(screen.getByRole('button',{name:'최신 설정 불러오기'}));expect(screen.queryByRole('alert')).not.toBeInTheDocument();expect(screen.getByLabelText('원시 관측 보존 기간')).toHaveValue('7');expect(screen.getByLabelText(/출근·퇴근 확인 알림/)).not.toBeChecked();await user.click(screen.getByRole('button',{name:'설정 저장'}));await waitFor(()=>expect(api.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({revision:2,attendanceEnabled:false})));});
 
- it('informs the user when a dated checkout prompt expires',async()=>{const {api,listeners}=fixture();api.answerCheckout=vi.fn(async()=>({expired:true,date:'2026-11-17',answer:false}));const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByText(/만료되어 실행되지 않았습니다/)).toBeInTheDocument();});
+ it('informs the user when a dated checkout prompt expires',async()=>{const {api,listeners}=fixture();api.answerCheckout=vi.fn(async()=>({expired:true,date:'2026-11-17',answer:false}));const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByText(/만료되어 실행되지 않았습니다/)).toBeInTheDocument();});
  it('associates an invalid attendance range with the end time and focuses it',async()=>{
   const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);
   await user.click(screen.getByRole('button',{name:'설정'}));
@@ -595,15 +604,15 @@ describe('DevDock dashboard',()=>{
   expect(screen.queryByRole('button',{name:'최신 설정 불러오기'})).not.toBeInTheDocument();
  });
 
- it('submits settings only once and keeps the revision',async()=>{const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getAllByRole('button',{name:'설정'})[0]);await user.click(screen.getByLabelText(/Windows 로그인 시 시작/));await user.click(screen.getByRole('button',{name:'설정 저장'}));await waitFor(()=>expect(api.saveSettings).toHaveBeenCalledTimes(1));expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({revision:1,autostartEnabled:true}));expect(api.setAutostart).not.toHaveBeenCalled();});
- it('keeps a remove confirmation revision when registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});await user.click(screen.getByRole('button',{name:'모니터링'}));await user.click(screen.getByRole('button',{name:'빌드 결과 제거'}));changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'항목 제거'}));expect(await screen.findByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByRole('dialog')).toBeInTheDocument();});
+ it('submits settings only once and keeps the revision',async()=>{const {api}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getAllByRole('button',{name:'설정'})[0]);await user.click(screen.getByLabelText(/Windows 로그인 시 시작/));await user.click(screen.getByRole('button',{name:'설정 저장'}));await waitFor(()=>expect(api.saveSettings).toHaveBeenCalledTimes(1));expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({revision:1,autostartEnabled:true}));expect(api.setAutostart).not.toHaveBeenCalled();});
+ it('keeps a remove confirmation revision when registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:'모니터링'}));await user.click(screen.getByRole('button',{name:'빌드 결과 제거'}));changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'항목 제거'}));expect(await screen.findByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByRole('dialog')).toBeInTheDocument();});
 
  it('signals readiness only after every event listener is registered',async()=>{
-  const {api,listeners}=fixture();let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});const subscribe=api.subscribe;api.subscribe=async(name,callback)=>{if(name==='checkout-prompt')await gate;return subscribe(name,callback);};Object.assign(api,{ready:async()=>{listeners.get('checkout-prompt')?.({date:'2026-11-17'});}});render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});expect(screen.queryByRole('dialog')).not.toBeInTheDocument();release();expect(await screen.findByText(/2026-11-17.*퇴근/)).toBeInTheDocument();
+  const {api,listeners}=fixture();let release!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;});const subscribe=api.subscribe;api.subscribe=async(name,callback)=>{if(name==='checkout-prompt')await gate;return subscribe(name,callback);};Object.assign(api,{ready:async()=>{listeners.get('checkout-prompt')?.({date:'2026-11-17'});}});render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});expect(screen.queryByRole('dialog')).not.toBeInTheDocument();release();expect(await screen.findByText(/2026-11-17.*퇴근/)).toBeInTheDocument();
  });
 
- it('closes the resolved checkout prompt and shows attendance execution failure',async()=>{const {api,listeners}=fixture();api.answerCheckout=async()=>({expired:false,attendanceError:'근태 실행 실패'});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByRole('alert')).toHaveTextContent('근태 실행 실패');expect(screen.queryByRole('dialog')).not.toBeInTheDocument();});
- it('keeps the checkout prompt open when resolving the answer fails',async()=>{const {api,listeners}=fixture();api.answerCheckout=async()=>{throw new Error('원장 저장 실패');};const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 상세 열기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByRole('alert')).toHaveTextContent('원장 저장 실패');expect(screen.getByRole('dialog')).toBeInTheDocument();});
+ it('closes the resolved checkout prompt and shows attendance execution failure',async()=>{const {api,listeners}=fixture();api.answerCheckout=async()=>({expired:false,attendanceError:'근태 실행 실패'});const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByRole('alert')).toHaveTextContent('근태 실행 실패');expect(screen.queryByRole('dialog')).not.toBeInTheDocument();});
+ it('keeps the checkout prompt open when resolving the answer fails',async()=>{const {api,listeners}=fixture();api.answerCheckout=async()=>{throw new Error('원장 저장 실패');};const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});listeners.get('checkout-prompt')!({date:'2026-11-17'});await user.click(await screen.findByRole('button',{name:'실행'}));expect(await screen.findByRole('alert')).toHaveTextContent('원장 저장 실패');expect(screen.getByRole('dialog')).toBeInTheDocument();});
 
 });
 
@@ -612,9 +621,10 @@ it('shows in-progress counts in the overview card and project detail', async()=>
   const {api}=fixture();
   const user=userEvent.setup();
   render(<App api={api}/>);
-  const row=await screen.findByRole('button',{name:'DevDock 상세 열기'});
+  const row=await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});
   expect(within(row).getByText('진행 중 1')).toBeInTheDocument();
-  await user.click(row);
+  await user.click(screen.getByRole('button',{name:'전체 보기'}));
+  await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));
   expect(screen.getAllByText('진행 중 1')).toHaveLength(2);
 });
 

@@ -49,7 +49,7 @@ it('shows progress until project sources finish and starts a new check after com
   throw new Error(command);
  };
  render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
- const project=await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ const project=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  const button=screen.getByRole('button',{name:'지금 확인'});
  fireEvent.click(button);
  expect(screen.getByText(/갱신 중 ·/)).toBeVisible();
@@ -84,8 +84,8 @@ it('refreshes a healthy project while keeping the last good counts for a failed 
   throw new Error(command);
  };
  render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
- const updated=await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
- const retained=screen.getByRole('button',{name:'두 번째 프로젝트 상세 열기'});
+ const updated=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ const retained=screen.getByRole('button',{name:'두 번째 프로젝트 일별 진행현황 보기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  const summary=await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(summary).getByRole('status')).toHaveTextContent('일부 확인 필요');
@@ -110,7 +110,7 @@ it('reports a source check delay instead of completing a refresh when all projec
   throw new Error(command);
  };
  render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
- await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  const summary=await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(summary).getByRole('status')).toHaveTextContent('원본 확인 지연 · 2개 프로젝트');
@@ -158,7 +158,7 @@ it('automatically applies online documents before fetching the dashboard, refere
   throw new Error(command);
  };
  render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
- const overview=await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ const overview=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  await waitFor(()=>expect(api.history).toHaveBeenCalled());
  requests.length=0;
  const button=screen.getByRole('button',{name:'지금 확인'});
@@ -253,7 +253,7 @@ it('retains progress and reference documents after a project sync error and a re
   throw new Error(command);
  };
  render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
- const overview=await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ const overview=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  expect(await screen.findByText(/진행률 자동 반영 실패.*문서 연결 충돌/)).toBeVisible();
  expect(within(overview).getByText('완료 보고 1')).toBeVisible();
@@ -273,7 +273,7 @@ it('keeps document refresh read only when previewing the workspace',async()=>{
   return {projects:[]} as T;
  };
  render(<App api={api} knowledge={knowledgeFixture({execute,readonlyPreview:true}).api}/>);
- await screen.findByRole('button',{name:'샘플 프로젝트 상세 열기'});
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  expect(await screen.findByText(/읽기 전용 미리보기/)).toBeVisible();
  expect(requests).toEqual([['project_refresh_changes',{projectIds:[]}]]);

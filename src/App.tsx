@@ -1,6 +1,6 @@
 // 데몬·프로젝트·차트·근태를 구분한 모던 다크 대시보드를 제공합니다.
 import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type FormEvent,type Ref,type ReactNode} from 'react';
-import {ArrowUpRight,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
+import {ArrowUpRight,ChartLine,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
 import type {Api,AttendanceRun,Daemon,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History,GitRefreshRecord,ProjectGitState} from './contracts';
 import {api as defaultApi} from './api';
 import DailyProgressChart from './components/charts/DailyProgressChart';
@@ -125,18 +125,24 @@ function OverviewProjectSummary({project,id,refreshedAt}:{project:ProjectProgres
   <span className="project-overview-updated"><span>마지막 업데이트: {updatedAt?<time dateTime={updatedAt}>{capturedAt(updatedAt)}</time>:<span>미확인</span>}</span>{elapsed&&<> <span className="project-overview-elapsed">({elapsed})</span></>}</span>
  </span>;
 }
-function ProgressRows({projects,onSelect,onAction,selection,refreshActions,overviewAt}:{overviewAt?:string;projects:DashboardProject[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>};refreshActions?:(id:string)=>ReactNode}){
+function ProgressRows({projects,onSelect,onAction,selection,refreshActions,overview}:{overview?:{at:string;selectedId?:string};projects:DashboardProject[];onSelect:(p:ProjectProgress)=>void;onAction:(value:ProjectAction)=>void;selection?:{id?:string;rowRef:Ref<HTMLButtonElement>};refreshActions?:(id:string)=>ReactNode}){
  const progressId=useId();
  if(!projects.length)return <div className="empty-project"><FolderKanban size={30}/><h3>첫 프로젝트를 연결하세요.</h3><p>체크리스트와 검증 근거를 연결하면 진행상황을 확인할 수 있습니다.</p></div>;
  return <div className="project-rows">{projects.map((p,index)=>{
   const expanded=selection?.id===p.id;
   const descriptionId=progressId+'-'+index;
   const overviewId=descriptionId+'-overview';
-  return <article className="project-list-item" key={p.id}><button className="project-row" type="button" aria-label={p.name+' 상세 열기'} aria-describedby={overviewAt!==undefined?overviewId+' '+descriptionId:descriptionId} aria-expanded={selection?expanded:undefined} aria-controls={expanded?'project-detail':undefined} ref={expanded?selection?.rowRef:undefined} onClick={()=>onSelect(p)}>
+  return <article className="project-list-item" key={p.id}><button className="project-row" type="button"
+   aria-label={p.name+(overview?' 일별 진행현황 보기':' 상세 열기')}
+   aria-describedby={overview?overviewId+' '+descriptionId:descriptionId}
+   aria-pressed={overview?overview.selectedId===p.id:undefined}
+   aria-expanded={selection?expanded:undefined}
+   aria-controls={overview?'daily-progress':expanded?'project-detail':undefined}
+   ref={expanded?selection?.rowRef:undefined} onClick={()=>onSelect(p)}>
   <span className="project-icon"><FolderKanban size={19}/></span>
-  <span className="project-copy"><strong>{p.name}</strong>{overviewAt!==undefined?<OverviewProjectSummary project={p} id={overviewId} refreshedAt={overviewAt}/>:<><span>{p.currentTask||'현재 작업 정보가 없습니다.'}</span><ProjectSource project={p} summary/></>}</span>
+  <span className="project-copy"><strong>{p.name}</strong>{overview?<OverviewProjectSummary project={p} id={overviewId} refreshedAt={overview.at}/>:<><span>{p.currentTask||'현재 작업 정보가 없습니다.'}</span><ProjectSource project={p} summary/></>}</span>
   <ProjectCompletion project={p} descriptionId={descriptionId} lastConfirmed={p.completionFromLastConfirmed}/>
-  <span className="project-row-end">{p.blocked>0&&<span className="warning-count">막힘 {p.blocked}</span>}<ChevronRight size={17}/></span>
+  <span className="project-row-end">{p.blocked>0&&<span className="warning-count">막힘 {p.blocked}</span>}{overview?<ChartLine size={17} aria-hidden="true"/>:<ChevronRight size={17}/>}</span>
  </button>{refreshActions?.(p.id)}<ProjectActions project={p} onAction={onAction}/></article>;
  })}</div>;
 }
@@ -562,9 +568,9 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     <div><h2 id="overview-projects-title">프로젝트 진행상황</h2><p>연결 {activeProjects.length}개 · 확인 필요 {activeProjects.filter(p=>p.blocked>0||p.sourceErrors?.length).length}개</p></div>
     <button className="text-button" onClick={()=>setPage('projects')}>전체 보기 <ArrowUpRight size={15}/></button>
    </div>
-   <ProgressRows overviewAt={snapshot.now} projects={activeProjects} onAction={setProjectAction} onSelect={openProject} refreshActions={projectRefreshActions}/>
+   <ProgressRows overview={{at:snapshot.now,selectedId:dailyProjectId}} projects={activeProjects} onAction={setProjectAction} onSelect={project=>setDailyProjectId(project.id)} refreshActions={projectRefreshActions}/>
   </section>
-  <section className="panel daily-panel" aria-labelledby="daily-title">
+  <section className="panel daily-panel" id="daily-progress" aria-labelledby="daily-title">
    <div className="section-heading">
     <div><h2 id="daily-title">프로젝트 일별 진행현황</h2><p>각 날짜의 마지막 작업 개수입니다. 새로고침할 때 갱신합니다.</p></div>
     {dailyProject&&<div className="daily-controls">
