@@ -626,6 +626,21 @@ impl KnowledgeService {
                 let time = chrono::DateTime::parse_from_rfc3339(&at).map_err(err)?;
                 let date = time.with_timezone(&chrono::Local).date_naive().to_string();
                 let count = counts(&b);
+                let reviewed: Option<(String, String)> = tx.query_row(
+                    "SELECT batch.batch_id, p.date
+                     FROM project_progress_points p JOIN import_batches batch USING(batch_id)
+                     WHERE p.project_id=?1 AND p.basis_id=?2 AND p.version=?3
+                        AND batch.active=1 AND json_extract(p.payload,'$.approvedCurrent')=1
+                        AND json_array(json_extract(batch.payload,'$.sourceBinding.currentVersionId'))=json(?4)
+                        AND json_extract(p.payload,'$.counts')=json(?5)
+                     ORDER BY batch.rowid DESC LIMIT 1",
+                    params![id,b["basisId"].as_str(),b["version"].as_i64(),b["sourceVersionIds"].to_string(),count.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional().map_err(err)?;
+                // 같은 날의 승인 관측이 대표 집계이며, 이전 독립 관측은 취소에 필요하다.
+                if reviewed.as_ref().is_some_and(|(_, applied_date)| *applied_date == date) {
+                    continue;
+                }
                 let mut spans = Vec::new();
                 for version in b["sourceVersionIds"].as_array().into_iter().flatten() {
                     let version = version.as_str().ok_or("invalid source version")?;
@@ -641,13 +656,18 @@ impl KnowledgeService {
                         spans.push(json!({"versionId":version,"sha256":hash,"locator":{"lines":{"start":1,"end":lines}}}));
                     }
                 }
-                let point_id = format!(
+                let batch = reviewed.as_ref().map(|(batch, _)| batch.as_str());
+                let mut point_id = format!(
                     "observed:{id}:{}:{}:{date}",
                     b["basisId"].as_str().unwrap(),
                     b["version"]
                 );
+                if let Some(batch) = batch {
+                    point_id.push(':');
+                    point_id.push_str(batch);
+                }
                 let point = json!({"date":date,"basisVersion":b["version"],"counts":count,"origin":"observed","coverage":"complete","sourceSpans":spans,"capturedAt":at});
-                tx.execute("INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'observed',NULL,?9) ON CONFLICT(point_id) DO UPDATE SET total=excluded.total,verified=excluded.verified,reported=excluded.reported,payload=excluded.payload WHERE julianday(json_extract(excluded.payload,'$.capturedAt'))>julianday(json_extract(project_progress_points.payload,'$.capturedAt'))",params![point_id,id,b["basisId"].as_str(),b["version"].as_i64(),date,count["total"].as_i64(),count["verified"].as_i64(),count["reportedComplete"].as_i64(),point.to_string()]).map_err(err)?;
+                tx.execute("INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'observed',?9,?10) ON CONFLICT(point_id) DO UPDATE SET total=excluded.total,verified=excluded.verified,reported=excluded.reported,payload=excluded.payload WHERE julianday(json_extract(excluded.payload,'$.capturedAt'))>julianday(json_extract(project_progress_points.payload,'$.capturedAt'))",params![point_id,id,b["basisId"].as_str(),b["version"].as_i64(),date,count["total"].as_i64(),count["verified"].as_i64(),count["reportedComplete"].as_i64(),batch,point.to_string()]).map_err(err)?;
                 tx.commit().map_err(err)?;
                 written += 1;
             }

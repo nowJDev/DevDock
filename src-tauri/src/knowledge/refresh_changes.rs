@@ -56,10 +56,13 @@ fn refresh_project(
         .optional()
         .map_err(err)?
         .unwrap_or_else(|| "legacy".into());
+    let bindings = basis_documents(connection, id)?;
     let mut query = connection.prepare(
         "SELECT v.version_id, d.document_id, d.source_id, json_extract(v.payload,'$.path'),
                 v.sha256, v.bytes, v.captured_at, v.kind, v.authored_date,
-                json_extract(d.payload,'$.mtime')
+                json_extract(d.payload,'$.mtime'),
+                EXISTS (SELECT 1 FROM project_refresh_acknowledgments a
+                        WHERE a.project_id=l.project_id AND a.version_id=v.version_id)
          FROM document_project_links l
          JOIN documents d USING(document_id)
          JOIN document_versions v ON v.document_id=d.document_id
@@ -70,8 +73,6 @@ fn refresh_project(
              AND json_extract(s.payload,'$.enabled')=1
              AND json_extract(s.payload,'$.archived') IS NOT 1
              AND v.kind!='generatedPublication'
-             AND NOT EXISTS (SELECT 1 FROM project_refresh_acknowledgments a
-                             WHERE a.project_id=l.project_id AND a.version_id=v.version_id)
              AND (l.method!='crossChecked' OR json_extract(v.payload,'$.crossCheckedProject')=l.project_id)
              AND (json_extract(scan.payload,'$.state') IS NOT 'online'
                  OR json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt'))
@@ -92,14 +93,14 @@ fn refresh_project(
                 }),
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
+                row.get::<_, bool>(10)?,
             ))
         })
         .map_err(err)?;
-    let bindings = basis_documents(connection, id)?;
     let reviews = document_reviews(connection, id)?;
     let mut pending = Vec::new();
     for row in rows {
-        let (document, authored_date, modified) = row.map_err(err)?;
+        let (mut document, authored_date, modified, acknowledged) = row.map_err(err)?;
         let version = document["versionId"]
             .as_str()
             .ok_or("missing document version")?;
@@ -107,12 +108,21 @@ fn refresh_project(
             .as_str()
             .ok_or("missing document id")?;
         if let Some(used_by) = bindings.get(document_id) {
-            if used_by.iter().any(|(basis, accepted)| {
-                accepted != version && !reviews.get(version).is_some_and(|r| r.resolved(basis))
-            }) {
+            let requires_review = used_by
+                .iter()
+                .any(|(_, accepted, development)| accepted != version && *development);
+            if requires_review {
+                document["isBasisSource"] = json!(true);
+                pending.push(document);
+            } else if !acknowledged
+                && used_by.iter().any(|(basis, accepted, _)| {
+                    accepted != version && !reviews.get(version).is_some_and(|r| r.resolved(basis))
+                })
+            {
                 pending.push(document);
             }
-        } else if useful_document(&document)
+        } else if !acknowledged
+            && useful_document(&document)
             && newer_than_baseline(
                 &document,
                 authored_date.as_deref(),
@@ -129,13 +139,17 @@ fn refresh_project(
     Ok(json!({"projectId": id, "mode":mode, "documents":pending}))
 }
 
-type BasisDocuments = HashMap<String, Vec<(String, String)>>;
+type BasisDocuments = HashMap<String, Vec<(String, String, bool)>>;
 
-fn basis_documents(connection: &Connection, project: &str) -> Result<BasisDocuments> {
+pub(super) fn basis_documents(connection: &Connection, project: &str) -> Result<BasisDocuments> {
     let mut query = connection
         .prepare(
-            "SELECT v.document_id, b.basis_id, v.version_id
+            "SELECT v.document_id, b.basis_id, v.version_id,
+                    COALESCE(b.kind='development' AND c.mode='managed'
+                        AND json_array_length(b.payload,'$.sourceVersionIds')=1
+                        AND json_array_length(b.payload,'$.authoritativeSourceIds')=1, 0)
          FROM progress_bases b
+         LEFT JOIN project_progress_control c USING(project_id)
          JOIN json_each(b.payload,'$.sourceVersionIds') binding
          JOIN document_versions v ON v.version_id=binding.value
          WHERE b.project_id=?1 AND COALESCE(json_extract(b.payload,'$.inactive'),0)=0
@@ -148,10 +162,11 @@ fn basis_documents(connection: &Connection, project: &str) -> Result<BasisDocume
     let mut bindings = BasisDocuments::new();
     while let Some(row) = rows.next().map_err(err)? {
         let document: String = row.get(0).map_err(err)?;
-        bindings
-            .entry(document)
-            .or_default()
-            .push((row.get(1).map_err(err)?, row.get(2).map_err(err)?));
+        bindings.entry(document).or_default().push((
+            row.get(1).map_err(err)?,
+            row.get(2).map_err(err)?,
+            row.get(3).map_err(err)?,
+        ));
     }
     Ok(bindings)
 }

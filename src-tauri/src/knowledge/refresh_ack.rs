@@ -45,17 +45,24 @@ impl KnowledgeService {
             &transaction,
             &json!({"projectId":project_id,"inputVersionIds":versions}),
         )?;
+        let bindings = super::refresh_changes::basis_documents(&transaction, project_id)?;
         let acknowledged_at = now();
         for version in &versions {
-            let generated: bool = transaction
+            let (generated, document): (bool, String) = transaction
                 .query_row(
-                    "SELECT kind='generatedPublication' FROM document_versions WHERE version_id=?1",
+                    "SELECT kind='generatedPublication',document_id FROM document_versions WHERE version_id=?1",
                     [version],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(err)?;
             if generated {
                 return Err("DevDock 게시 결과는 진행 자료 확인 대상에 포함되지 않습니다.".into());
+            }
+            if bindings
+                .get(&document)
+                .is_some_and(|bases| bases.iter().any(|(_, _, development)| *development))
+            {
+                return Err("공식 개발 원문은 원문 변경 검토에서 확인해 주세요.".into());
             }
             transaction
                 .execute(

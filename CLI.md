@@ -74,6 +74,8 @@ devdock-cli progress history --input range.json
 
 분석 요청 ID를 현재 Codex에 전달하고 문서 버전·해시·원문 구간을 확인한 결과를 lease token과 함께 제출합니다. 앱에서 검토 후보를 확인하고 선택한 변경을 반영합니다. 과거 가져오기는 기본 `history` 모드이고 현재 작업 변경은 별도의 `current` 모드를 요구한다.
 
+관리 중인 공식 개발 원문을 검토하려면 최신 버전 한 건으로 정형 분석을 실행합니다. `analysis preview`에 `sourceRefresh`가 있으면 변경 전후 집계와 작업별 원문 구간을 확인할 수 있습니다. 검토를 마친 뒤 `progress apply`의 `current` 모드에 미리보기의 `candidateIds`와 `sourceRefresh` 객체를 전달합니다. 객체의 `token`에는 미리보기 식별값을, `approvedDescriptionTaskIds`에는 `requiresApproval`인 작업 중 같은 작업으로 확인한 ID를 담습니다. 한 행이라도 판단이 보류되면 적용을 보류하세요. 적용하면 상태와 원문 연결이 한 배치로 저장되며 `progress undo`로 함께 취소할 수 있습니다.
+
 관리 전환한 프로젝트는 DB 기준으로 집계한다. 기존 task/status 쓰기는 전용 문서·진행 명령 사용을 안내하며 거절한다. 기존 기준 미기록 관측은 `legacy`로 조회하고 명시적 보관 미리보기·반영으로 90일 이후에도 보존할 수 있다. 새 진행 기준과 자동 합산하지 않는다.
 
 ## 일일보고

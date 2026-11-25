@@ -19,7 +19,7 @@ export interface BasisTask { taskId: string; title: string; revision: number; st
 export interface ProgressBasis { basisId: string; version: number; versions?:number[]; projectId: string; kind: 'summary' | 'development' | 'feature' | 'acceptance' | 'legacy'; name: string; tasks: BasisTask[]; authoritativeSourceIds: string[]; sourceVersionIds: string[] }
 export interface Counts { total: number; verified: number; reportedComplete: number; inProgress: number; blocked: number }
 export interface ProjectProgressView { projectId: string; revision: number; mode: 'legacy' | 'managed'; basis: ProgressBasis | null; bases: ProgressBasis[]; counts: Counts; reportRatio: number | null; verifiedRatio: number | null; sourceFreshness: string }
-export interface DocumentVersion { versionId: string; documentId: string; sourceId: string; path: string; sha256: string; bytes: number; capturedAt: string; authoredDate?: string | null; kind: string }
+export interface DocumentVersion { versionId: string; documentId: string; sourceId: string; path: string; sha256: string; bytes: number; capturedAt: string; authoredDate?: string | null; kind: string; isBasisSource?: boolean }
 export interface ProjectRefreshReview {
   projectId: string;
   mode: 'legacy' | 'managed';
@@ -38,7 +38,13 @@ export interface ProgressSyncResult {
 }
 export type CandidateKind = 'workEntry' | 'historicalSnapshot' | 'currentTaskUpdate' | 'basisDefinition' | 'projectLink';
 export interface ImportCandidate { candidateId: string; fingerprint: string; kind: CandidateKind; workDate?: string; authoredDate?: string; effectiveDate?: string; sourceSpans: SourceSpan[]; proposedChanges: Json; applied?:boolean; reviewState: 'pending' | 'accepted' | 'rejected' | 'conflict' }
-export interface ImportPreview { jobId: string; projectId: string; basisId?: string; basisVersion?:number|null; expectedProjectRevision: number; inputVersionIds: string[]; candidates: ImportCandidate[]; conflicts: string[] }
+export interface SourceRefreshPreview {
+  token: string; documentPath: string; previousVersionId: string; currentVersionId: string;
+  beforeCounts: Counts; afterCounts: Counts; candidateIds: string[];
+  rows: {taskId:string; beforeState:TaskState; afterState:TaskState; beforeTitle:string; afterTitle:string; beforeSpan:SourceSpan; afterSpan:SourceSpan; requiresApproval:boolean}[];
+}
+export interface SourceRefreshApplication { previousVersionId: string; currentVersionId: string; previousSha256: string; currentSha256: string; appliedAt: string }
+export interface ImportPreview { jobId: string; projectId: string; basisId?: string; basisVersion?:number|null; expectedProjectRevision: number; inputVersionIds: string[]; candidates: ImportCandidate[]; conflicts: string[]; sourceRefresh?: SourceRefreshPreview; sourceRefreshIssue?: string }
 export interface AnalysisJob { jobId: string; projectId: string; kind: 'progressAnalysis' | 'dailyReport' | 'documentPublishDraft'; requestId?:string; state: string; inputVersionIds: string[]; expectedProjectRevision: number; basisId?: string; createdAt: string }
 export interface HistoryPoint { date: string; basisVersion: number; counts: (Omit<Counts,'inProgress'> & {inProgress?:number|null}) | null; origin: 'observed' | 'reconstructed' | 'correction'; coverage: string; sourceSpans: SourceSpan[]; capturedAt: string; approvedCurrent?:boolean }
 export interface ProjectHistory { projectId: string; basisId: string; from: string; through: string; points: HistoryPoint[]; workEntries: Json[]; comparisons?: HistoryPoint[] }

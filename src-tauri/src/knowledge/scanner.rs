@@ -6,13 +6,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
+const MAX_LEDGER_FILE: u64 = 4 * 1024 * 1024;
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -130,6 +131,73 @@ fn excluded(path: &Path, source: &Value) -> bool {
         })
     })
 }
+
+fn eligible_document(path: &Path, relative: &str, source: &Value) -> bool {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
+    ["md", "txt", "json"]
+        .iter()
+        .any(|s| extension.eq_ignore_ascii_case(s))
+        // The NAS allocation map is control metadata and is read separately.
+        && !(source["location"] == "nas" && relative == super::publish_files::MAP)
+        && !source["include"].as_array().is_some_and(|includes| {
+            !includes.is_empty()
+                && !includes.iter().any(|entry| {
+                    entry.as_str().is_some_and(|entry| {
+                        relative.starts_with(&entry.replace('\\', "/"))
+                    })
+                })
+        })
+}
+
+fn source_file_limit(relative: &str, source: &Value) -> u64 {
+    if source["enabled"] == true
+        && source["archived"] != true
+        && source["scope"] == "project"
+        && source["projectId"].as_str().is_some_and(|id| !id.is_empty())
+        && source["location"] == "local"
+        && relative.rsplit('/').next() == Some("delivery-tasks.json")
+        && source["include"].as_array().is_some_and(|includes| {
+            includes.iter().any(|entry| {
+                entry
+                    .as_str()
+                    .is_some_and(|entry| relative == entry.replace('\\', "/"))
+            })
+        })
+    {
+        MAX_LEDGER_FILE
+    } else {
+        MAX_FILE
+    }
+}
+
+fn file_limit_error(path: &str, size: u64, limit: u64) -> String {
+    format!("{path}: file limit ({size} bytes, limit {limit} bytes)")
+}
+
+fn read_bounded(file: fs::File, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(err)?;
+    Ok(bytes)
+}
+
+fn read_verified_cache(path: &Path, size: u64, hash: &str) -> Result<String> {
+    if size > MAX_LEDGER_FILE {
+        return Err("document cache byte limit".into());
+    }
+    let file = fs::File::open(path).map_err(err)?;
+    if file.metadata().map_err(err)?.len() != size {
+        return Err("document cache length mismatch".into());
+    }
+    let bytes = read_bounded(file, size)?;
+    if bytes.len() as u64 != size {
+        return Err("document cache length mismatch".into());
+    }
+    if sha256(&bytes) != hash {
+        return Err("document cache hash mismatch".into());
+    }
+    String::from_utf8(bytes).map_err(err)
+}
+
 fn modified(meta: &fs::Metadata) -> String {
     meta.modified()
         .ok()
@@ -200,30 +268,13 @@ impl Walker<'_> {
                 self.walk(&path, depth + 1);
                 continue;
             }
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !["md", "txt", "json"].contains(&ext.as_str()) {
-                continue;
-            }
             let rel = relative.to_string_lossy().replace('\\', "/");
-            if self.source["include"].as_array().is_some_and(|xs| {
-                !xs.is_empty()
-                    && !xs.iter().any(|x| {
-                        x.as_str()
-                            .is_some_and(|s| rel.starts_with(&s.replace('\\', "/")))
-                    })
-            }) {
+            if !eligible_document(relative, &rel, self.source) {
                 continue;
             }
-            // The NAS allocation map is control metadata and is read separately.
-            if self.source["location"] == "nas" && rel == super::publish_files::MAP {
-                continue;
-            }
-            if meta.len() > MAX_FILE {
-                self.errors.push(format!("{rel}: file limit"));
+            let file_limit = source_file_limit(&rel, self.source);
+            if meta.len() > file_limit {
+                self.errors.push(file_limit_error(&rel, meta.len(), file_limit));
                 continue;
             }
             let mtime = modified(&meta);
@@ -238,10 +289,26 @@ impl Walker<'_> {
                 self.errors.push("scan byte limit".into());
                 return;
             }
-            match fs::read(&path) {
+            let remaining = MAX_SCAN - self.bytes;
+            let read = fs::File::open(&path)
+                .map_err(err)
+                .and_then(|file| read_bounded(file, file_limit.min(remaining)));
+            match read {
                 Ok(bytes) => {
-                    if bytes.len() as u64 > MAX_FILE
-                        || fs::metadata(&path).ok().is_none_or(|after| {
+                    let size = bytes.len() as u64;
+                    let after = fs::metadata(&path).ok();
+                    self.bytes += size.min(remaining);
+                    if size > file_limit {
+                        let actual = after.as_ref().map_or(size, |meta| meta.len().max(size));
+                        self.errors.push(file_limit_error(&rel, actual, file_limit));
+                        continue;
+                    }
+                    if size > remaining {
+                        self.errors.push("scan byte limit".into());
+                        return;
+                    }
+                    if size != meta.len()
+                        || after.is_none_or(|after| {
                             after.len() != meta.len() || modified(&after) != mtime
                         })
                     {
@@ -253,7 +320,6 @@ impl Walker<'_> {
                         continue;
                     }
                     let hash = sha256(&bytes);
-                    self.bytes += bytes.len() as u64;
                     if let Err(e) = fs::write(self.stage.join(&hash), &bytes) {
                         self.errors.push(err(e));
                         continue;
@@ -871,13 +937,14 @@ impl KnowledgeService {
             .sum::<u64>();
         let mut prepared = vec![];
         let mut seen = HashSet::new();
+        let mut staged_sizes = HashMap::new();
         for s in v["sources"].as_array().ok_or("invalid scan result")? {
             let sid = s["sourceId"].as_str().ok_or("missing source")?;
             let source = cfg["sources"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|x| x["sourceId"] == sid && x["enabled"] == true)
+                .find(|x| x["sourceId"] == sid && x["enabled"] == true && x["archived"] != true)
                 .ok_or("source unavailable")?;
             if !matches!(
                 s["state"].as_str(),
@@ -887,9 +954,20 @@ impl KnowledgeService {
             }
             for f in s["files"].as_array().ok_or("invalid scan files")? {
                 let path = f["path"].as_str().ok_or("missing relative path")?;
-                relative_path(path)?;
-                if !seen.insert((sid.to_owned(), path.to_owned())) {
+                let relative = path.replace('\\', "/");
+                let parsed_path = relative_path(&relative)?;
+                if excluded(&parsed_path, source)
+                    || !eligible_document(&parsed_path, &relative, source)
+                {
+                    return Err(format!("{path}: scan path outside source configuration"));
+                }
+                if !seen.insert((sid, relative.to_lowercase())) {
                     return Err("duplicate scan path".into());
+                }
+                let limit = source_file_limit(&relative, source);
+                let size = f["bytes"].as_u64().ok_or("invalid bytes")?;
+                if size > limit {
+                    return Err(file_limit_error(path, size, limit));
                 }
                 let hash = f["sha256"].as_str().ok_or("missing hash")?;
                 if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -897,16 +975,37 @@ impl KnowledgeService {
                 }
                 let target = cache.join(hash);
                 if f["unchanged"] != true {
-                    let bytes = fs::read(stage.join(hash)).map_err(err)?;
-                    if bytes.len() as u64 > MAX_FILE
-                        || json!(bytes.len()) != f["bytes"]
-                        || sha256(&bytes) != hash
-                        || std::str::from_utf8(&bytes).is_err()
-                    {
-                        return Err("scan hash or encoding mismatch".into());
+                    let file = fs::File::open(stage.join(hash)).map_err(err)?;
+                    let actual = file.metadata().map_err(err)?.len();
+                    if actual > limit {
+                        return Err(file_limit_error(path, actual, limit));
                     }
+                    if actual != size {
+                        return Err(format!("{path}: scan length mismatch"));
+                    }
+                    let source_bytes = staged_sizes.entry(sid).or_insert(0);
+                    if *source_bytes + actual > MAX_SCAN {
+                        return Err(format!("{path}: scan byte limit"));
+                    }
+                    let bytes = read_bounded(file, limit.min(MAX_SCAN - *source_bytes))?;
+                    let read_size = bytes.len() as u64;
+                    if read_size > limit {
+                        let actual = fs::metadata(stage.join(hash))
+                            .map_or(read_size, |meta| meta.len().max(read_size));
+                        return Err(file_limit_error(path, actual, limit));
+                    }
+                    if read_size != size {
+                        return Err(format!("{path}: scan length mismatch"));
+                    }
+                    if sha256(&bytes) != hash {
+                        return Err(format!("{path}: scan hash mismatch"));
+                    }
+                    if std::str::from_utf8(&bytes).is_err() {
+                        return Err(format!("{path}: invalid UTF-8"));
+                    }
+                    *source_bytes += read_size;
                     if !target.exists() {
-                        if cache_size + bytes.len() as u64 > MAX_CACHE {
+                        if cache_size + read_size > MAX_CACHE {
                             return Err("document_cache_quota; retained evidence preserved".into());
                         }
                         let mut out = fs::OpenOptions::new()
@@ -914,16 +1013,19 @@ impl KnowledgeService {
                             .create_new(true)
                             .open(&target)
                             .map_err(err)?;
-                        out.write_all(&bytes).map_err(err)?;
-                        out.sync_all().map_err(err)?;
-                        cache_size += bytes.len() as u64;
+                        if let Err(error) = out.write_all(&bytes).and_then(|_| out.sync_all()) {
+                            drop(out);
+                            let _ = fs::remove_file(&target);
+                            return Err(err(error));
+                        }
+                        cache_size += read_size;
                     }
                 } else if !target.is_file() {
                     return Err("unchanged cache missing".into());
                 }
                 let mut record = f.clone();
                 record["lastSeenAt"] = s["checkedAt"].clone();
-                prepared.push((sid.to_owned(), source.clone(), record, target));
+                prepared.push((sid, source, record, target, size));
             }
         }
         let mut c = self.db()?;
@@ -933,7 +1035,7 @@ impl KnowledgeService {
         if super::store::config(&tx)?["revision"] != v["revision"] {
             return Err("scan_config_conflict".into());
         }
-        for (sid, source, f, target) in prepared {
+        for (sid, source, f, target, size) in prepared {
             let path = f["path"].as_str().unwrap();
             let normalized = path.replace('\\', "/").to_lowercase();
             let id: Option<String> = tx
@@ -947,7 +1049,8 @@ impl KnowledgeService {
             let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
             tx.execute("INSERT INTO documents VALUES(?1,?2,?3,?4) ON CONFLICT(source_id,normalized_path) DO UPDATE SET payload=excluded.payload",params![id,sid,normalized,f.to_string()]).map_err(err)?;
             let hash = f["sha256"].as_str().unwrap();
-            let body = fs::read_to_string(&target).map_err(err)?;
+            let body = read_verified_cache(&target, size, hash)
+                .map_err(|error| format!("{path}: {error}"))?;
             let owner = if source["scope"] == "global" {
                 let registry = self.engine.registry()?;
                 let full = Path::new(source["root"].as_str().ok_or("source root missing")?)
@@ -981,7 +1084,7 @@ impl KnowledgeService {
                     id,
                     hash,
                     target.to_string_lossy(),
-                    f["bytes"].as_i64().ok_or("invalid bytes")?,
+                    size as i64,
                     now(),
                     kind,
                     json!({"sourceId":sid,"path":path,"crossCheckedProject":owner}).to_string()
@@ -1083,31 +1186,37 @@ impl KnowledgeService {
         if start == 0 || limit == 0 || limit > 1000 {
             return Err("invalid line range".into());
         }
+        let (hash, text) = self.read_cached_document(id)?;
+        let lines = text.lines();
+        let total_lines = lines.clone().count();
+        let mut excerpt = String::new();
+        for (index, line) in lines.skip(start - 1).take(limit).enumerate() {
+            if excerpt.len() + usize::from(index != 0) + line.len() > MAX_FILE as usize {
+                return Err("document excerpt byte limit; request fewer lines".into());
+            }
+            if index != 0 {
+                excerpt.push('\n');
+            }
+            excerpt.push_str(line);
+        }
+        Ok(json!({"versionId":id,"sha256":hash,"start":start,"totalLines":total_lines,"text":excerpt}))
+    }
+
+    pub(super) fn read_cached_document(&self, id: &str) -> Result<(String, String)> {
         let c = self.db()?;
-        let (hash, path): (String, String) = c
+        let (hash, path, size): (String, String, i64) = c
             .query_row(
-                "SELECT sha256,cache_path FROM document_versions WHERE version_id=?1",
+                "SELECT sha256,cache_path,bytes FROM document_versions WHERE version_id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(err)?;
-        let bytes = fs::read(path).map_err(err)?;
-        if sha256(&bytes) != hash {
-            return Err("cache hash mismatch".into());
+        let size = u64::try_from(size).map_err(|_| "document cache length mismatch")?;
+        let mut text = read_verified_cache(Path::new(&path), size, &hash)?;
+        let bom_length = text.len() - text.trim_start_matches('\u{feff}').len();
+        if bom_length != 0 {
+            text.drain(..bom_length);
         }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(err)?
-            .trim_start_matches('\u{feff}');
-        let lines: Vec<_> = text.lines().collect();
-        let excerpt = lines
-            .iter()
-            .skip(start - 1)
-            .take(limit)
-            .copied()
-            .collect::<Vec<_>>()
-            .join("\n");
-        Ok(
-            json!({"versionId":id,"sha256":hash,"start":start,"totalLines":lines.len(),"text":excerpt}),
-        )
+        Ok((hash, text))
     }
 }

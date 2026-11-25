@@ -302,6 +302,8 @@ fn preserves_explicit_document_acknowledgment() {
         .acknowledge_refresh_documents("p", &[version(&engine)], 2)
         .unwrap();
 
+    let pending = knowledge.project_refresh_changes(&["p".into()]).unwrap();
+    assert!(pending["projects"][0]["documents"].as_array().unwrap().is_empty());
     assert_eq!(sync(&engine, &["s"])["projects"][0]["updatedTasks"], 0);
     assert_eq!(
         knowledge.get_project_progress("p", None).unwrap()["basis"]["sourceVersionIds"],

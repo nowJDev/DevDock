@@ -12,6 +12,7 @@ pub mod publisher;
 mod refresh_ack;
 mod refresh_changes;
 mod refresh_cutover;
+mod reviewed_refresh;
 pub mod report_ipc;
 mod report_picker;
 mod resume_documents;

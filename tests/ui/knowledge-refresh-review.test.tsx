@@ -13,6 +13,14 @@ const basis:ProgressBasis={basisId:'b',version:1,projectId:'p',name:'기본 작�
 const counts={total:1,verified:0,reportedComplete:0,inProgress:0,blocked:0};
 const managed:ProjectProgressView={projectId:'p',mode:'managed',revision:2,basis,bases:[basis],counts,reportRatio:0,verifiedRatio:0,sourceFreshness:'unlinked'};
 const preview:ImportPreview={jobId:'job',projectId:'p',basisId:'b',expectedProjectRevision:2,inputVersionIds:['v-new'],conflicts:[],candidates:[{candidateId:'c',fingerprint:'hash',kind:'currentTaskUpdate',sourceSpans:[{versionId:'v-new',sha256:'new',locator:{lines:{start:2,end:3}}}],proposedChanges:{taskId:'T1',state:'reportedComplete',expectedTaskRevision:1},reviewState:'accepted'}]};
+const sourceRefresh={
+ token:'source-token',documentPath:document.path,previousVersionId:'v-old',currentVersionId:'v-new',
+ beforeCounts:counts,afterCounts:{...counts,reportedComplete:1},candidateIds:['c'],rows:[{
+  taskId:'T1',beforeState:'pending',afterState:'reportedComplete',beforeTitle:'이전 작업 설명',afterTitle:'새로운 작업 설명',
+  beforeSpan:{versionId:'v-old',sha256:'old',locator:{lines:{start:4,end:5}}},afterSpan:preview.candidates[0].sourceSpans[0],requiresApproval:true,
+ }],
+} as const;
+const sourceBinding={previousVersionId:'v-old',currentVersionId:'v-new',previousSha256:'old',currentSha256:'new',appliedAt:'2026-11-25T09:00:00Z'};
 
 describe('새로고침 자료 검토',()=>{
  it('opens only changed documents and uses their exact versions after explicit selection',async()=>{
@@ -135,6 +143,68 @@ describe('새로고침 자료 검토',()=>{
   expect(await screen.findByText('1 / 2 → 2 / 2')).toBeVisible();
  });
 
+ it.each([true,false])('requires description approval before applying a whole source version (state candidate: %s)',async(hasCandidate)=>{
+  const review:ImportPreview={...preview,candidates:hasCandidate?[{...preview.candidates[0],reviewState:'pending'}]:[],sourceRefresh:{
+   ...sourceRefresh,candidateIds:hasCandidate?['c']:[],afterCounts:hasCandidate?sourceRefresh.afterCounts:counts,
+   rows:[{...sourceRefresh.rows[0],afterState:hasCandidate?'reportedComplete':'pending'},
+    {...sourceRefresh.rows[0],taskId:'T2',beforeTitle:'또 다른 이전 설명',afterTitle:'또 다른 최신 설명',afterState:'pending',
+     beforeSpan:{...sourceRefresh.rows[0].beforeSpan,locator:{lines:{start:6,end:7}}}}],
+  }};
+  const user=userEvent.setup(),onRefreshApplied=vi.fn(),f=knowledgeFixture({
+   progress:vi.fn(async()=>managed),parse:vi.fn(async()=>review),
+   preview:vi.fn(async()=>({...preview,candidates:[]})),
+   read:vi.fn(async()=>({versionId:'v-old',sha256:'old',start:4,totalLines:5,text:'이전 원문 근거'})),
+  });
+  const execute=vi.fn(async(_command:string,_args?:Record<string,unknown>)=>({sourceRefresh:sourceBinding}));
+  f.api.execute=async<T,>(command:string,args?:Record<string,unknown>)=>await execute(command,args) as T;
+  render(<ProjectKnowledge api={f.api} project={{...project,progressMode:'managed'}} refreshVersion={0} onRefreshApplied={onRefreshApplied}
+   refreshReview={{projectId:'p',mode:'managed',documents:[document]}}/>);
+  await user.click(screen.getByRole('checkbox',{name:'변경된 작업.md 분석에 포함'}));
+  await user.click(screen.getByRole('button',{name:'정형 문서 분석'}));
+  const apply=await screen.findByRole('button',{name:'검토한 원문 버전 반영'});
+  expect(screen.getByText(hasCandidate?'0 / 1 → 1 / 1':'0 / 1 → 0 / 1')).toBeVisible();
+  expect(screen.getByText('이전 작업 설명')).toBeVisible();
+  expect(screen.getByText('새로운 작업 설명')).toBeVisible();
+  expect(apply).toBeDisabled();
+  await user.click(screen.getByRole('button',{name:'이전 원문 · 4~5행 보기'}));
+  expect(await within(screen.getByRole('dialog')).findByText('이전 원문 근거')).toBeVisible();
+  expect(f.api.read).toHaveBeenCalledWith('v-old',4,200);
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('checkbox',{name:'T1 설명 변경 승인'}));
+  expect(apply).toBeDisabled();
+  await user.click(screen.getByRole('checkbox',{name:'T2 설명 변경 승인'}));
+  expect(execute).not.toHaveBeenCalled();
+  await user.click(apply);
+  expect(execute).toHaveBeenCalledExactlyOnceWith('apply_import',{selection:{
+   jobId:'job',candidateIds:hasCandidate?['c']:[],expectedProjectRevision:2,idempotencyKey:expect.any(String),mode:'current',correction:false,
+   sourceRefresh:{token:'source-token',approvedDescriptionTaskIds:['T1','T2']},
+  }});
+  await waitFor(()=>expect(onRefreshApplied).toHaveBeenCalledOnce());
+  expect(await screen.findByText(/원문 확인됨 · v-new/)).toBeVisible();
+ });
+
+ it('shows the applied source versions in history and refreshes the project after reverting a whole source',async()=>{
+  const user=userEvent.setup(),onRefreshApplied=vi.fn(),f=knowledgeFixture({progress:vi.fn(async()=>managed)});
+  const execute=vi.fn(async(command:string,_args?:Record<string,unknown>)=>{
+   if(command==='list_import_batches')return {batches:[{batchId:'source-batch',active:true,createdAt:sourceBinding.appliedAt,sourceBinding}]};
+   if(command==='undo_import')return {};
+   throw Error(command);
+  });
+  f.api.execute=async<T,>(command:string,args?:Record<string,unknown>)=>await execute(command,args) as T;
+  render(<ProjectKnowledge api={f.api} project={{...project,progressMode:'managed'}} refreshVersion={0} onRefreshApplied={onRefreshApplied}/>);
+  await user.click(screen.getByRole('tab',{name:'작업 이력'}));
+  expect(await screen.findByText('원문 버전 v-old → v-new')).toBeVisible();
+  for(const [name,id] of [['이전 원문 보기','v-old'],['반영한 원문 보기','v-new']]){
+   await user.click(screen.getByRole('button',{name}));
+   expect(await within(screen.getByRole('dialog')).findByText('원문')).toBeVisible();
+   expect(f.api.read).toHaveBeenLastCalledWith(id,1,200);
+   await user.keyboard('{Escape}');
+  }
+  await user.click(screen.getByRole('button',{name:'반영 취소'}));
+  expect(execute).toHaveBeenCalledWith('undo_import',{batchId:'source-batch',expectedProjectRevision:2});
+  await waitFor(()=>expect(onRefreshApplied).toHaveBeenCalledOnce());
+ });
+
  it('requires explicit confirmation before marking only selected changed documents as reviewed',async()=>{
   const other={...document,versionId:'v-other',documentId:'d-other',path:'남은 자료.md',sha256:'other'};
   const f=knowledgeFixture({progress:vi.fn(async()=>managed)}),onRefreshApplied=vi.fn(),user=userEvent.setup();
@@ -153,6 +223,40 @@ describe('새로고침 자료 검토',()=>{
   expect(screen.queryByRole('checkbox',{name:'변경된 작업.md 분석에 포함'})).not.toBeInTheDocument();
   expect(screen.getByRole('checkbox',{name:'남은 자료.md 분석에 포함'})).not.toBeChecked();
   expect(onRefreshApplied).toHaveBeenCalledOnce();
+ });
+
+ it('keeps an official source in review when acknowledging a reference copy of the same text',async()=>{
+  const official={...document,kind:'document',isBasisSource:true};
+  const reference={...document,versionId:'v-reference',documentId:'d-reference',path:'참고 자료.md',isBasisSource:false};
+  const user=userEvent.setup(),f=knowledgeFixture({progress:vi.fn(async()=>managed)});
+  const execute=vi.fn(async(_command:string,_args?:Record<string,unknown>)=>({}));
+  f.api.execute=async<T,>(command:string,args?:Record<string,unknown>)=>await execute(command,args) as T;
+  render(<ProjectKnowledge api={f.api} project={{...project,progressMode:'managed'}} refreshVersion={0}
+   refreshReview={{projectId:'p',mode:'managed',documents:[reference,official]}}/>);
+  const officialChoice=screen.getByRole('checkbox',{name:'변경된 작업.md 분석에 포함'});
+  await user.click(officialChoice);
+  const acknowledge=screen.getByRole('button',{name:'변경 없음으로 확인'});
+  expect(acknowledge).toBeDisabled();
+  expect(screen.getByText('기준 원문')).toBeVisible();
+  await user.click(screen.getByRole('checkbox',{name:'참고 자료.md 분석에 포함'}));
+  await user.click(acknowledge);
+  const dialog=screen.getByRole('dialog',{name:'변경 없음으로 확인'});
+  expect(within(dialog).queryByText(official.path)).not.toBeInTheDocument();
+  await user.click(within(dialog).getByRole('button',{name:'선택 자료 확인 처리'}));
+  expect(execute).toHaveBeenCalledWith('acknowledge_refresh_documents',{projectId:'p',versionIds:['v-reference'],expectedProjectRevision:2});
+  expect(officialChoice).toBeChecked();
+ });
+
+ it('shows the reason why a whole source version cannot be applied without state candidates',async()=>{
+  const user=userEvent.setup(),f=knowledgeFixture({
+   progress:vi.fn(async()=>managed),parse:vi.fn(async()=>({...preview,candidates:[],sourceRefreshIssue:'reviewed_source_structure_changed'})),
+  });
+  render(<ProjectKnowledge api={f.api} project={{...project,progressMode:'managed'}} refreshVersion={0}
+   refreshReview={{projectId:'p',mode:'managed',documents:[document]}}/>);
+  await user.click(screen.getByRole('checkbox',{name:'변경된 작업.md 분석에 포함'}));
+  await user.click(screen.getByRole('button',{name:'정형 문서 분석'}));
+  expect(await screen.findByText(/원문의 작업 정의나 구조가 달라졌습니다/)).toBeVisible();
+  expect(screen.queryByRole('button',{name:'검토한 원문 버전 반영'})).not.toBeInTheDocument();
  });
 
  it('opens the existing basis editor to reconnect selected document versions',async()=>{

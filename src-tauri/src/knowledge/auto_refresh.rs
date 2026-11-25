@@ -4,13 +4,14 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
-struct DocumentVersions {
-    source: String,
-    path: String,
-    previous_id: String,
-    previous_hash: String,
-    current_id: String,
-    current_hash: String,
+pub(super) struct DocumentVersions {
+    pub(super) document_id: String,
+    pub(super) source: String,
+    pub(super) path: String,
+    pub(super) previous_id: String,
+    pub(super) previous_hash: String,
+    pub(super) current_id: String,
+    pub(super) current_hash: String,
 }
 
 struct BasisUpdate {
@@ -212,14 +213,8 @@ impl KnowledgeService {
 
         let mut expected_tasks = BTreeMap::new();
         for document in &bindings {
-            let official_weekly_checklist = basis["kind"] == "development"
-                && document
-                    .path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .is_some_and(|name| {
-                        name.eq_ignore_ascii_case("VTS_PC_VR_통합_뷰어_진행_체크리스트.md")
-                    });
+            let official_weekly_checklist =
+                basis["kind"] == "development" && official_weekly_checklist(&document.path);
             let previous = parse_tasks(
                 self,
                 &document.previous_id,
@@ -343,14 +338,14 @@ fn document_change_rejected(
     )
     .map_err(err)
 }
-fn current_document(
+pub(super) fn current_document(
     db: &Connection,
     project: &str,
     previous_version: &str,
 ) -> Result<Option<DocumentVersions>> {
     db.query_row(
         "SELECT d.source_id, json_extract(d.payload,'$.path'),
-                previous.version_id, previous.sha256, active.version_id, active.sha256
+                previous.version_id, previous.sha256, active.version_id, active.sha256, d.document_id
          FROM document_versions previous
          JOIN documents d ON d.document_id=previous.document_id
          JOIN document_versions active ON active.document_id=d.document_id
@@ -381,6 +376,7 @@ fn current_document(
                 previous_hash: row.get(3)?,
                 current_id: row.get(4)?,
                 current_hash: row.get(5)?,
+                document_id: row.get(6)?,
             })
         },
     )
@@ -388,7 +384,7 @@ fn current_document(
     .map_err(err)
 }
 
-fn parse_tasks(
+pub(super) fn parse_tasks(
     service: &KnowledgeService,
     version: &str,
     hash: &str,
@@ -427,7 +423,13 @@ fn parse_tasks(
     Ok((!by_id.is_empty()).then_some(by_id))
 }
 
-fn same_structure(previous: &Value, current: &Value, official_weekly_checklist: bool) -> bool {
+pub(super) fn official_weekly_checklist(path: &str) -> bool {
+    path.rsplit(['/', '\\'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case("VTS_PC_VR_통합_뷰어_진행_체크리스트.md"))
+}
+
+pub(super) fn same_structure(previous: &Value, current: &Value, official_weekly_checklist: bool) -> bool {
     // 공식 주차별 체크리스트는 완료 행의 설명에 검증 결과를 기록한다.
     let completion_note = official_weekly_checklist
         && previous["state"] != "reportedComplete"

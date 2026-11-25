@@ -4,6 +4,7 @@ use super::{
     models::SourceSpan,
     now, parser,
     progress::{self, ProgressBasis},
+    reviewed_refresh::{self, Approval},
     KnowledgeService, Result,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -24,6 +25,8 @@ struct Selection {
     correction: bool,
     #[serde(default)]
     recheck_sources: bool,
+    #[serde(default)]
+    source_refresh: Option<Approval>,
 }
 fn history_mode() -> String {
     "history".into()
@@ -46,12 +49,15 @@ fn applied_import(c: &Connection, selection: &Selection) -> Result<Option<Value>
         || old["candidateIds"] != json!(selection.candidate_ids)
         || old["mode"] != selection.mode
         || old["correction"] != selection.correction
+        || old["sourceRefreshSelection"] != json!(selection.source_refresh)
     {
         return Err("idempotency_key_conflict".into());
     }
-    Ok(Some(
-        json!({"batchId":id,"active":active==1,"duplicate":true}),
-    ))
+    let mut response = json!({"batchId":id,"active":active==1,"duplicate":true});
+    if !old["sourceBinding"].is_null() {
+        response["sourceRefresh"] = old["sourceBinding"].clone();
+    }
+    Ok(Some(response))
 }
 
 fn apply_job(c: &Connection, selection: &Selection) -> Result<Value> {
@@ -161,12 +167,14 @@ impl KnowledgeService {
         let selection: Selection = serde_json::from_value(input).map_err(err)?;
         if selection.idempotency_key.trim().is_empty()
             || selection.idempotency_key.len() > 128
-            || selection.candidate_ids.is_empty()
+            || (selection.candidate_ids.is_empty() && selection.source_refresh.is_none())
             || selection.candidate_ids.len() > 5000
+            || (selection.source_refresh.is_some()
+                && (selection.mode != "current" || selection.correction))
         {
             return Err("invalid import selection".into());
         }
-        if selection.recheck_sources {
+        if selection.recheck_sources || selection.source_refresh.is_some() {
             if selection.mode != "current" {
                 return Err("source recheck requires current progress mode".into());
             }
@@ -233,7 +241,21 @@ impl KnowledgeService {
         let mut seen = HashSet::new();
         let mut current_tasks = HashSet::new();
         let mut current_spans = Vec::new();
-        for id in &selection.candidate_ids {
+        let ordinary_candidates = if let Some(approval) = &selection.source_refresh {
+            let candidates = jobs::import_candidates(&tx, &selection.job_id)?;
+            let plan = self
+                .reviewed_refresh_plan(&tx, &job, &candidates)?
+                .ok_or("reviewed_source_not_available")?;
+            let (binding, spans) =
+                plan.apply(&tx, &job, &batch_id, approval, &selection.candidate_ids)?;
+            metadata["sourceBinding"] = binding;
+            metadata["sourceRefreshSelection"] = json!(approval);
+            current_spans = spans;
+            &[][..]
+        } else {
+            selection.candidate_ids.as_slice()
+        };
+        for id in ordinary_candidates {
             if !seen.insert(id) {
                 return Err("duplicate selected candidate".into());
             }
@@ -441,7 +463,12 @@ impl KnowledgeService {
         tx.execute("UPDATE analysis_jobs SET payload=json_set(payload,'$.expectedProjectRevision',?1) WHERE job_id=?2",
             params![selection.expected_project_revision+1,selection.job_id]).map_err(err)?;
         tx.commit().map_err(err)?;
-        Ok(json!({"batchId":batch_id,"active":true,"applied":seen.len()}))
+        let mut response =
+            json!({"batchId":batch_id,"active":true,"applied":selection.candidate_ids.len()});
+        if !metadata["sourceBinding"].is_null() {
+            response["sourceRefresh"] = metadata["sourceBinding"].clone();
+        }
+        Ok(response)
     }
     pub fn list_import_batches(&self, project: &str) -> Result<Value> {
         self.require_project(project)?;
@@ -478,6 +505,9 @@ impl KnowledgeService {
             return Err("batch already inactive".into());
         }
         let mut metadata: Value = serde_json::from_str(&text).map_err(err)?;
+        if !metadata["sourceBinding"].is_null() {
+            reviewed_refresh::undo_binding(&tx, &project, batch, &metadata["sourceBinding"])?;
+        }
         for basis in metadata["createdBases"].as_array().unwrap() {
             let id = basis["basisId"].as_str().unwrap();
             let version = basis["version"].as_i64().unwrap();

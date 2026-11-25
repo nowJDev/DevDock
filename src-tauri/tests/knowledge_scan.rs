@@ -4,6 +4,10 @@ use serde_json::json;
 use std::{fs, path::Path, time::Duration};
 use tempfile::TempDir;
 fn fixture() -> (TempDir, Engine, String) {
+    fixture_with_location("nas")
+}
+
+fn fixture_with_location(location: &str) -> (TempDir, Engine, String) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("문서 폴더");
     fs::create_dir(&root).unwrap();
@@ -13,7 +17,7 @@ fn fixture() -> (TempDir, Engine, String) {
         None,
     )
     .unwrap();
-    e.knowledge().upsert_document_source(json!({"sourceId":"s","scope":"project","projectId":"p","location":"nas","root":root,"roles":["handover"],"enabled":true}),0).unwrap();
+    e.knowledge().upsert_document_source(json!({"sourceId":"s","scope":"project","projectId":"p","location":location,"root":root,"roles":["handover"],"enabled":true}),0).unwrap();
     (d, e, root.to_string_lossy().into_owned())
 }
 fn scan(e: &Engine) -> serde_json::Value {
@@ -211,6 +215,211 @@ fn timeout_keeps_last_valid_cache_and_file_limit_is_partial() {
     .unwrap();
     assert_eq!(scan(&e)["sources"][0]["state"], "partial");
 }
+
+const MIB: usize = 1024 * 1024;
+
+fn write_ledger(path: &Path, bytes: usize) {
+    let start = b"{\"tasks\":[],\"padding\":\"";
+    let end = b"\"}";
+    let mut contents = Vec::from(start.as_slice());
+    contents.resize(bytes - end.len(), b'a');
+    contents.extend_from_slice(end);
+    fs::write(path, contents).unwrap();
+}
+
+#[test]
+fn explicit_local_project_ledger_uses_four_mib_in_both_scan_processes() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,
+        "include":["docs/delivery-tasks.json"]
+    }), 1).unwrap();
+    let docs = Path::new(&root).join("docs");
+    fs::create_dir(&docs).unwrap();
+    let ledger = docs.join("delivery-tasks.json");
+    for size in [2_146_954, 4 * MIB] {
+        write_ledger(&ledger, size);
+        let result = scan(&engine);
+        assert_eq!(result["sources"][0]["state"], "online", "{result}");
+        let listed = knowledge.list_project_documents("p", 0).unwrap();
+        assert_eq!(listed["documents"][0]["bytes"], size);
+        let version = listed["documents"][0]["versionId"].as_str().unwrap();
+        assert!(knowledge.read_document_version(version, 1, 1)
+            .unwrap_err().contains("excerpt"));
+        assert!(knowledge.create_analysis_job(json!({
+            "projectId":"p", "inputVersionIds":[version]
+        })).is_ok());
+    }
+    write_ledger(&ledger, 4 * MIB + 1);
+    let result = scan(&engine);
+    assert_eq!(result["sources"][0]["state"], "partial");
+    let detail = result["sources"][0]["errors"][0].as_str().unwrap();
+    assert!(detail.contains("4194305") && detail.contains("4194304"), "{detail}");
+    assert_eq!(knowledge.list_project_documents("p", 0).unwrap()["documents"][0]["bytes"], 4 * MIB);
+}
+
+#[test]
+fn other_documents_keep_the_two_mib_scan_limit() {
+    for (location, name, include) in [
+        ("nas", "delivery-tasks.json", "delivery-tasks.json"),
+        ("local", "notes.json", "notes.json"),
+        ("local", "delivery-tasks.json", ""),
+        ("local", "docs/delivery-tasks.json", "docs"),
+    ] {
+        let (_dir, engine, root) = fixture_with_location(location);
+        engine.knowledge().upsert_document_source(json!({
+            "sourceId":"s","scope":"project","projectId":"p","location":location,
+            "root":root,"roles":["checklist"],"enabled":true,
+            "include":if include.is_empty() { json!([]) } else { json!([include]) }
+        }), 1).unwrap();
+        let path = Path::new(&root).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_ledger(&path, 2 * MIB + 1);
+        let result = scan(&engine);
+        assert_eq!(result["sources"][0]["state"], "partial", "{result}");
+        let detail = result["sources"][0]["errors"][0].as_str().unwrap();
+        assert!(detail.contains("2097153") && detail.contains("2097152"), "{detail}");
+    }
+}
+
+#[test]
+fn parent_checks_config_and_actual_staging_bytes_before_replacing_a_version() {
+    let (dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,
+        "include":["delivery-tasks.json", "notes.json"]
+    }), 1).unwrap();
+    fs::write(Path::new(&root).join("delivery-tasks.json"), "{}").unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    let stage = dir.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let candidate = vec![b'a'; 2 * MIB + 1];
+    let hash = scanner::sha256(&candidate);
+    fs::write(stage.join(&hash), &candidate).unwrap();
+    let result = |path: &str, size: usize, hash: &str| {
+        json!({"revision":2,"sources":[{"sourceId":"s","state":"online","files":[
+            {"path":path,"sha256":hash,"bytes":size}
+        ]}]})
+    };
+    assert!(knowledge.ingest_scan_result(result("unregistered.json", 2, &hash), &stage)
+        .unwrap_err().contains("outside source configuration"));
+    let error = knowledge.ingest_scan_result(result("notes.json", 2 * MIB, &hash), &stage)
+        .unwrap_err();
+    assert!(error.contains("2097153") && error.contains("2097152"), "{error}");
+    assert!(knowledge.ingest_scan_result(result("delivery-tasks.json", 2, &hash), &stage)
+        .unwrap_err().contains("length mismatch"));
+    let wrong_hash = scanner::sha256(b"wrong");
+    fs::write(stage.join(&wrong_hash), &candidate).unwrap();
+    assert!(knowledge.ingest_scan_result(
+        result("delivery-tasks.json", candidate.len(), &wrong_hash), &stage,
+    ).unwrap_err().contains("hash mismatch"));
+    let invalid = vec![0xff; 2 * MIB + 1];
+    let invalid_hash = scanner::sha256(&invalid);
+    fs::write(stage.join(&invalid_hash), &invalid).unwrap();
+    assert!(knowledge.ingest_scan_result(
+        result("delivery-tasks.json", invalid.len(), &invalid_hash), &stage,
+    ).unwrap_err().contains("invalid UTF-8"));
+    let docs = knowledge.list_project_documents("p", 0).unwrap();
+    assert_eq!(docs["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(docs["documents"][0]["bytes"], 2);
+}
+
+#[test]
+fn accepted_ledger_remains_readable_after_disabling_its_source() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    let source = json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,"include":["delivery-tasks.json"]
+    });
+    knowledge.upsert_document_source(source.clone(), 1).unwrap();
+    let path = Path::new(&root).join("delivery-tasks.json");
+    let mut body = Vec::from("\u{feff}{\n".as_bytes());
+    body.resize(4 * MIB - 2, b' ');
+    body.extend(b"\n}");
+    fs::write(&path, &body).unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    let docs = knowledge.list_project_documents("p", 0).unwrap();
+    let version = docs["documents"][0]["versionId"].as_str().unwrap();
+    let mut disabled = source;
+    disabled["enabled"] = json!(false);
+    knowledge.upsert_document_source(disabled, 2).unwrap();
+    let excerpt = knowledge.read_document_version(version, 1, 1).unwrap();
+    let hash = scanner::sha256(&body);
+    assert_eq!(excerpt["text"], "{");
+    assert_eq!(excerpt["sha256"], hash);
+    fs::write(engine.data_dir().join("document-cache").join(&hash), "{}").unwrap();
+    assert!(knowledge.read_document_version(version, 1, 1)
+        .unwrap_err().contains("cache length mismatch"));
+}
+
+#[test]
+fn expanded_ledgers_share_the_existing_per_source_scan_budget() {
+    let (dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    let includes: Vec<_> = (0..17).map(|i| format!("{i}/delivery-tasks.json")).collect();
+    let source = json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,"include":includes
+    });
+    knowledge.upsert_document_source(source.clone(), 1).unwrap();
+    for relative in &includes {
+        let path = Path::new(&root).join(relative);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::File::create(path).unwrap().set_len((4 * MIB) as u64).unwrap();
+    }
+    let stage = dir.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let request = stage.join("request.json");
+    fs::write(&request, json!({
+        "jobId":"budget","revision":2,"sources":[source],"force":true
+    }).to_string()).unwrap();
+    scanner::run_scan_worker(&request).unwrap();
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(stage.join("result.json")).unwrap()).unwrap();
+    let state = &result["sources"][0];
+    assert_eq!(state["state"], "partial");
+    assert_eq!(state["errors"][0], "scan byte limit");
+    let scanned = state["files"].as_array().unwrap();
+    assert_eq!(scanned.len(), 16);
+    let mut over_budget = result.clone();
+    let absent = includes.iter().find(|path| !scanned.iter().any(|file| file["path"] == **path)).unwrap();
+    let mut extra = scanned[0].clone();
+    extra["path"] = json!(absent);
+    over_budget["sources"][0]["files"].as_array_mut().unwrap().push(extra);
+    assert!(knowledge.ingest_scan_result(over_budget, &stage)
+        .unwrap_err().contains("scan byte limit"));
+    assert_eq!(knowledge.list_project_documents("p", 0).unwrap()["documents"], json!([]));
+}
+
+#[test]
+fn expanded_ledger_respects_the_cache_quota_and_keeps_previous_evidence() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,"include":["delivery-tasks.json"]
+    }), 1).unwrap();
+    let path = Path::new(&root).join("delivery-tasks.json");
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    let filler = engine.data_dir().join("document-cache").join("quota-fixture");
+    fs::File::create(filler).unwrap().set_len((256 * MIB - 2) as u64).unwrap();
+    write_ledger(&path, 2 * MIB + 1);
+    let result = engine.knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf())
+        .refresh_project_sources(Some("p")).unwrap();
+    assert_eq!(result["sources"][0]["state"], "error");
+    assert!(result["sources"][0]["detail"].as_str().unwrap().contains("document_cache_quota"));
+    let docs = knowledge.list_project_documents("p", 0).unwrap();
+    let version = docs["documents"][0]["versionId"].as_str().unwrap();
+    assert_eq!(knowledge.read_document_version(version, 1, 1).unwrap()["text"], "{}");
+}
+
 #[test]
 fn cache_cleanup_preserves_referenced_and_latest_versions() {
     let (_d, e, root) = fixture();
