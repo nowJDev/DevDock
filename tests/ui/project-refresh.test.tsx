@@ -122,6 +122,103 @@ const documents:ProjectRefreshReview['documents']=[{
  capturedAt:'2026-11-18T11:00:00+09:00',kind:'dailyLog',
 }];
 
+it('groups shared collection problems and retries the selected source without rerunning Git or daemon checks',async()=>{
+ const api=dashboardFixture();
+ const snapshot=await api.snapshot();
+ const project=snapshot.projects[0];
+ snapshot.projects=[project,{...project,id:'other',name:'두 번째 프로젝트'}];
+ const checkGit=vi.fn(async()=>({state:'ready' as const,checkedAt:snapshot.now,remote:{state:'ok' as const,checkedAt:snapshot.now,ref:'origin/main',head:'dcdb670a123456'}}));
+ api.checkProjectGit=checkGit;
+ const requests:unknown[][]=[];
+ const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
+  requests.push([command,args]);
+  if(command==='refresh_project_sources'){
+   const shared={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'local',projectIds:[project.id,'other']};
+   return args?.sourceIds
+    ?{sources:[{...shared,state:'online',problems:[]}]} as T
+    :{sources:[{...shared,state:'partial',problemCount:3,problemCounts:{fileLimit:2,depthLimit:1},problems:[{code:'fileLimit',path:'draft/profile.json',actualBytes:3_145_728,limitBytes:2_097_152}]},
+      {sourceId:'records',name:'프로젝트 참고 자료',scope:'project',location:'nas',projectIds:['other'],state:'offline',problems:[{code:'offline'}]}]} as T;
+  }
+  if(command==='sync_project_progress'||command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ const knowledge=knowledgeFixture({execute});
+ knowledge.setConfig({revision:1,nasIntervalSec:30,localIntervalSec:5,sources:[{
+  sourceId:'shared',scope:'global',projectId:null,location:'local',root:'C:/work/handovers',roles:['handover'],enabled:true,
+ }]});
+ render(<App api={api} knowledge={knowledge.api}/>);
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ let summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getAllByText(/공용 인수인계.*관련 프로젝트 2개/)).toHaveLength(1);
+ expect(within(summary).queryByText('읽기 실패')).not.toBeInTheDocument();
+ fireEvent.click(within(summary).getByText(/공용 인수인계.*관련 프로젝트 2개/));
+ expect(within(summary).getByText('draft/profile.json')).toBeVisible();
+ expect(within(summary).getByText(/3 MiB.*2 MiB/)).toBeVisible();
+ expect(within(summary).getByText('파일 크기 한도 초과 · 2건')).toBeVisible();
+ expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
+ fireEvent.click(within(summary).getByRole('button',{name:'공용 인수인계 소스 다시 확인'}));
+ summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).queryByText(/공용 인수인계/)).not.toBeInTheDocument();
+ expect(within(summary).getByText(/프로젝트 참고 자료/)).toBeVisible();
+ expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
+ expect(requests).toContainEqual(['refresh_project_sources',{projectId:null,sourceIds:['shared']}]);
+ expect(api.refresh).toHaveBeenCalledTimes(1);
+ expect(checkGit).toHaveBeenCalledTimes(2);
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ const shared=await screen.findByText(/공용 인수인계.*관련 프로젝트 2개/);
+ fireEvent.click(shared);
+ fireEvent.click(screen.getByRole('button',{name:'공용 인수인계 소스 설정'}));
+ expect(await screen.findByRole('heading',{name:'문서 연결 수정'})).toBeVisible();
+ expect(screen.getByRole('textbox',{name:'문서 폴더 경로'})).toHaveValue('C:/work/handovers');
+});
+
+it('passes official observations for partial sources and retries only the blocked basis sources',async()=>{
+ const api=dashboardFixture();
+ const snapshot=await api.snapshot();
+ const project=snapshot.projects[0];
+ const requests:unknown[][]=[];
+ const basis={basisId:'tracker',name:'공식 주차표',sourceIds:['official','ledger']};
+ let lookup=0;
+ const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
+  requests.push([command,args]);
+  if(command==='refresh_project_sources'){
+   lookup++;
+   return {observationId:lookup===1?'first':lookup===2?'second':'third',historyError:lookup===1?'기록 저장 오류':undefined,sources:[{
+    sourceId:'official',projectIds:[project.id],state:lookup===3?'online':'partial',problems:args?.officialOnly
+     ?[{code:'missingFile',path:'CURRENT.md',official:true}]
+     :[{code:'invalidUtf8',path:'draft.txt'}],
+   }]} as T;
+  }
+  if(command==='sync_project_progress')return {projects:[{projectId:project.id,updatedTasks:0,appliedDocuments:0,basisResults:[{
+   ...basis,status:args?.observationId==='third'?'confirmed':'failed',reason:'파일을 찾을 수 없습니다.',
+   retainedVersions:[{versionId:'bound-v1',sha256:'abcdef123456789',capturedAt:snapshot.now,path:'current.md'}],
+  }]}]} as T;
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ let summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getByText(/공식 주차표.*공식 원문 확인 실패/)).toBeVisible();
+ expect(within(summary).getByText(/진행 이력 기록 실패.*기록 저장 오류/)).toBeVisible();
+ expect(within(summary).queryByText(/문서 폴더 확인 실패/)).not.toBeInTheDocument();
+ fireEvent.click(within(summary).getByText('마지막 반영 원문 1개'));
+ expect(within(summary).getByText('abcdef123456')).toBeVisible();
+ expect(requests).toContainEqual(['sync_project_progress',{projectId:null,successfulSourceIds:[],observationId:'first'}]);
+ fireEvent.click(within(summary).getByRole('button',{name:'공식 주차표 원문 다시 확인'}));
+ summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getByText('CURRENT.md')).toBeVisible();
+ expect(within(summary).getByText('등록된 공식 원문을 찾을 수 없습니다.')).toBeVisible();
+ expect(within(summary).getAllByText(/official.*수집 일부 실패/)).toHaveLength(1);
+ fireEvent.click(within(summary).getByRole('button',{name:'공식 주차표 원문 다시 확인'}));
+ summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).queryByText(/공식 원문 확인 실패/)).not.toBeInTheDocument();
+ expect(within(summary).getByText(/official.*수집 일부 실패/)).toBeVisible();
+ expect(requests).toContainEqual(['refresh_project_sources',{projectId:project.id,sourceIds:['official','ledger'],officialOnly:true,basisId:'tracker'}]);
+});
+
 it('automatically applies online documents before fetching the dashboard, reference documents, and chart',async()=>{
  const api=dashboardFixture();
  const snapshot=await api.snapshot();

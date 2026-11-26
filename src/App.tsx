@@ -15,8 +15,8 @@ import './styles/project-actions.css';
 import Modal from './components/Dialog';
 import ProjectOrderDialog from './components/ProjectOrderDialog';
 import {knowledgeApi as defaultKnowledge,type KnowledgeApi} from './knowledge/api';
-import type {ProgressSyncResult,ProjectProgressView,ProjectRefreshReview,RefreshSourceResult} from './knowledge/contracts';
-import RefreshStatus,{RefreshActions,type RefreshResult} from './components/RefreshStatus';
+import type {ProgressSyncResult,ProjectProgressView,ProjectRefreshReview,RefreshBasisResult,RefreshSourceResult,RefreshSourcesResult} from './knowledge/contracts';
+import RefreshStatus,{RefreshActions,type RefreshBasisDisplayResult,type RefreshResult} from './components/RefreshStatus';
 type Page='overview'|'projects'|'monitors'|'settings';
 type DashboardProject=ProjectProgress&{completionFromLastConfirmed?:true};
 type DashboardSnapshot=Omit<Snapshot,'projects'>&{projects:DashboardProject[]};
@@ -38,6 +38,26 @@ const errorMessage=(error:unknown)=>String(error).replace(/^Error: /,'');
 const progressCounts=(p:ProjectProgress)=>[p.total,p.verified,p.reportedComplete,p.inProgress,p.blocked].join(':');
 const scanStates:Record<string,string>={timeout:'시간 초과',delayed:'확인 지연',denied:'권한 없음',offline:'연결할 수 없음',partial:'일부 파일을 읽지 못했습니다.',invalidRoot:'폴더를 찾지 못했습니다.'};
 const sourceIssue=(source:RefreshSourceResult)=>[source.name,source.reason||scanStates[source.state]||'문서 폴더를 읽지 못했습니다.'].filter(Boolean).join(' · ');
+const hasSourceDiagnostics=(source:RefreshSourceResult)=>source.problems!==undefined||source.scope!==undefined;
+type RefreshSelection={sourceIds:string[];officialOnly?:true;basisId?:string};
+
+const normalizedRefreshPath=(path:string)=>path.replaceAll('\\','/').toLowerCase();
+
+function mergeBasisResults(previous:RefreshBasisDisplayResult[]|undefined,current:RefreshBasisResult[]|undefined,sources:RefreshSourceResult[],selectedBasis?:string){
+ if(!current)return previous;
+ const checked=new Set(current.map(basis=>basis.basisId));
+ const displayed=current.map(basis=>{
+  if(basis.status!=='failed')return basis;
+  const paths=new Set(basis.retainedVersions?.flatMap(version=>version.path?[normalizedRefreshPath(version.path)]:[]));
+  const targeted=selectedBasis===basis.basisId;
+  const problems=sources.filter(source=>basis.sourceIds.includes(source.sourceId)).flatMap(source=>
+   (source.problems??[]).filter(problem=>problem.path
+    ?problem.official&&(paths.has(normalizedRefreshPath(problem.path))||(targeted&&!paths.size))
+    :problem.official||targeted));
+  return {...basis,problems};
+ });
+ return [...(previous??[]).filter(basis=>!checked.has(basis.basisId)),...displayed];
+}
 
 type HistoryRequest={projectId:string;hours:number;refreshVersion:number;attempt:number;through?:string};
 type LoadedHistory=HistoryRequest&{state:'ready';history:History};
@@ -381,48 +401,58 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    }finally{answeringAttendance.current=false;}
   });
  }
- async function refreshWorkspace(projectId?:string){
+ async function refreshWorkspace(projectId?:string,selection?:RefreshSelection){
   if(manualRefresh.current||busy)return;
   manualRefresh.current=true;
   const generation=loadGeneration.current;
   const previous=new Map((snapshot?.projects??[]).map(p=>[p.id,progressCounts(p)]));
-  setRefreshPhase(projectId?'갱신 중 · 프로젝트 자료를 다시 확인하고 있습니다.':'갱신 중 · 데몬과 프로젝트 자료를 확인하고 있습니다.');
+  setRefreshPhase(selection?'갱신 중 · 선택한 원본을 다시 확인하고 있습니다.':projectId?'갱신 중 · 프로젝트 자료를 다시 확인하고 있습니다.':'갱신 중 · 데몬과 프로젝트 자료를 확인하고 있습니다.');
   try{
    const checkGit=api.checkProjectGit;
-   const git=checkGit?(snapshot?Promise.resolve(snapshot.projects):api.registry().then(current=>current.projects))
+   const git=checkGit&&!selection?(snapshot?Promise.resolve(snapshot.projects):api.registry().then(current=>current.projects))
     .then(projects=>Promise.all(projects.filter(p=>!p.archived&&(!projectId||p.id===projectId)).map(async project=>{
      const result=await checkGit(project.id,true).catch(():ProjectGitState=>({state:'unavailable',checkedAt:new Date().toISOString()}));
      return {project,result};
     })),()=>[]):Promise.resolve([]);
-   const daemon=(projectId?Promise.resolve(undefined):api.refresh()).then(value=>{
-    if(!projectId&&generation===loadGeneration.current){
+   const daemon=(projectId||selection?Promise.resolve(undefined):api.refresh()).then(value=>{
+    if(!projectId&&!selection&&generation===loadGeneration.current){
      const delayed=value&&typeof value==='object'&&'pollState' in value&&value.pollState==='delayed';
      setRefreshPhase(delayed?'갱신 중 · 데몬 확인 지연, 프로젝트 자료를 확인하고 있습니다.':'갱신 중 · 데몬 조회 완료, 프로젝트 자료를 확인하고 있습니다.');
     }
     return value;
    });
    const preview=knowledge.readonlyPreview===true;
-   const sources=preview
-    ?Promise.resolve({sources:[] as RefreshSourceResult[]})
-    :knowledge.execute<{sources:RefreshSourceResult[]}>('refresh_project_sources',{projectId:projectId??null});
+   const sources:Promise<RefreshSourcesResult>=preview
+    ?Promise.resolve({sources:[]})
+    :knowledge.execute<RefreshSourcesResult>('refresh_project_sources',{projectId:projectId??null,...selection});
    const [daemonResult,sourceResult]=await Promise.allSettled([daemon,sources]);
    if(generation!==loadGeneration.current)return;
    const sourcesChecked=sourceResult.status==='fulfilled'?sourceResult.value.sources:[];
+   const observationId=sourceResult.status==='fulfilled'?sourceResult.value.observationId:undefined;
    const successfulSourceIds=[...new Set(sourcesChecked.filter(source=>source.state==='online').map(source=>source.sourceId))];
    let progressSync:ProgressSyncResult|undefined;
    let progressSyncError:string|undefined;
-   if(!preview&&successfulSourceIds.length){
+   if(!preview&&(observationId||successfulSourceIds.length)){
     setRefreshPhase('갱신 중 · 프로젝트 진행률을 자동 반영하고 있습니다.');
     try{
-     progressSync=await knowledge.execute<ProgressSyncResult>('sync_project_progress',{projectId:projectId??null,successfulSourceIds});
+     progressSync=await knowledge.execute<ProgressSyncResult>('sync_project_progress',{
+      projectId:projectId??null,successfulSourceIds,...(observationId?{observationId}:{}),
+     });
     }catch(e){progressSyncError=errorMessage(e);}
    }
    if(generation!==loadGeneration.current)return;
    setRefreshPhase('갱신 중 · 프로젝트 결과를 불러오고 있습니다.');
+   const affected=projectId?[projectId]:selection?[...new Set([
+    ...sourcesChecked.flatMap(source=>source.projectIds),
+    ...(refreshResult?.sourceWarnings??[]).filter(source=>selection.sourceIds.includes(source.sourceId)).flatMap(source=>source.projectIds),
+    ...(progressSync?.projects??[]).filter(project=>project.basisResults?.length||project.updatedTasks||project.appliedDocuments||project.error).map(project=>project.projectId),
+   ])]:[];
+   const changes=selection&&!affected.length?Promise.resolve({value:{projects:[] as ProjectRefreshReview[]}}):
+    knowledge.execute<{projects:ProjectRefreshReview[]}>('project_refresh_changes',{projectIds:affected})
+     .then(value=>({value}),error=>({error}));
    const [latest,changesResult,gitResults]=await Promise.all([
     load(true),
-    knowledge.execute<{projects:ProjectRefreshReview[]}>('project_refresh_changes',{projectIds:projectId?[projectId]:[]})
-     .then(value=>({value}),error=>({error})),
+    changes,
     git,
    ]);
    if(generation!==loadGeneration.current)return;
@@ -445,39 +475,68 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
     issues.push('데몬 확인이 지연됐습니다.');
    if(sourceResult.status==='rejected')issues.push('문서 폴더 확인 실패. '+errorMessage(sourceResult.reason));
    if(progressSyncError)issues.push('진행률 자동 반영 실패. '+progressSyncError);
-   if(progressSync?.historyError)issues.push('진행 이력 기록 실패. '+progressSync.historyError);
+   const historyErrors=[sourceResult.status==='fulfilled'?sourceResult.value.historyError:undefined,
+    ...sourcesChecked.map(source=>source.historyError),progressSync?.historyError];
+   for(const historyError of new Set(historyErrors))if(historyError)issues.push('진행 이력 기록 실패. '+historyError);
    if('error' in changesResult)issues.push('참고 자료 조회 실패. '+errorMessage(changesResult.error));
    if(!latest)issues.push('최신 대시보드를 읽지 못했습니다.');
    const reviews='value' in changesResult?changesResult.value.projects:[];
    const sourceFailures=sourcesChecked.filter(s=>s.state!=='online');
-   for(const source of sourceFailures.filter(s=>!s.projectIds.length))issues.push(sourceIssue(source));
+   const legacyFailures=sourceFailures.filter(s=>!hasSourceDiagnostics(s));
+   for(const source of legacyFailures.filter(s=>!s.projectIds.length))issues.push(sourceIssue(source));
+   const sourceWarnings=sourceFailures.filter(hasSourceDiagnostics);
    const rows=(latest?.projects??snapshot?.projects??[])
-    .filter(p=>!p.archived&&(!projectId||p.id===projectId))
+    .filter(p=>!p.archived&&(!projectId&&!selection||affected.includes(p.id)))
     .map(p=>{
-     const failures=sourceFailures.filter(s=>s.projectIds.includes(p.id));
+     const failures=legacyFailures.filter(s=>s.projectIds.includes(p.id));
      const snapshotIssues=latest?(p.sourceErrors??[]):['최신 집계를 읽지 못했습니다.'];
-     const documentIssues=sourceResult.status==='rejected'?['문서 폴더를 확인하지 못했습니다.']:[];
+     const documentIssues=!selection&&sourceResult.status==='rejected'?['문서 폴더를 확인하지 못했습니다.']:[];
      const prior=previous.get(p.id);
      const synced=progressSync?.projects.find(result=>result.projectId===p.id);
      const gitStatus=gitById.get(p.id);
-     return {projectId:p.id,name:p.name,review:reviews.find(r=>r.projectId===p.id),
-      updated:Boolean(latest&&prior&&progressCounts(p)!==prior),
-      updatedTasks:synced?.updatedTasks,appliedDocuments:synced?.appliedDocuments,
-      syncIssue:synced?.error?'진행률 자동 반영 실패. '+synced.error:undefined,
-      gitState:gitStatus?.state==='unavailable'?'unavailable' as const:gitStatus?.remote?.state,
-      gitRemote:gitStatus?.remote,
+     const previousRow=selection?refreshResult?.projects.find(row=>row.projectId===p.id):undefined;
+     const syncAffected=synced&&(synced.basisResults?.length||synced.updatedTasks||synced.appliedDocuments||synced.error);
+     return {projectId:p.id,name:p.name,review:'value' in changesResult?reviews.find(r=>r.projectId===p.id):previousRow?.review,
+      updated:Boolean(latest&&prior&&progressCounts(p)!==prior)||(!syncAffected&&Boolean(previousRow?.updated)),
+      updatedTasks:syncAffected?synced.updatedTasks:previousRow?.updatedTasks,
+      appliedDocuments:syncAffected?synced.appliedDocuments:previousRow?.appliedDocuments,
+      syncIssue:synced?.error?'진행률 자동 반영 실패. '+synced.error:syncAffected?undefined:previousRow?.syncIssue,
+      basisResults:mergeBasisResults(previousRow?.basisResults,synced?.basisResults,sourcesChecked,selection?.officialOnly?selection.basisId:undefined),
+      gitState:gitStatus?.state==='unavailable'?'unavailable' as const:gitStatus?.remote?.state??previousRow?.gitState,
+      gitRemote:gitStatus?.remote??previousRow?.gitRemote,
       issues:[...new Set([...snapshotIssues,...documentIssues,...failures.map(sourceIssue)])],
       delayed:!snapshotIssues.length&&!documentIssues.length&&failures.length>0&&failures.every(s=>s.state==='delayed')};
     });
-   setRefreshResult(last=>({issues,preview,projects:projectId?
-    [...(last?.projects??[]).filter(r=>r.projectId!==projectId),...rows]:rows}));
+   setRefreshResult(last=>{
+    if(!projectId&&!selection)return {issues,preview,projects:rows,sourceWarnings};
+    const mergedRows=new Map(last?.projects.map(row=>[row.projectId,row]));
+    for(const row of rows)mergedRows.set(row.projectId,row);
+    const mergedWarnings=new Map(last?.sourceWarnings?.map(source=>[source.sourceId,source]));
+    if(!selection?.officialOnly&&sourceResult.status==='fulfilled'){
+     for(const sourceId of selection?.sourceIds??[])mergedWarnings.delete(sourceId);
+     for(const source of sourcesChecked)if(source.state==='online')mergedWarnings.delete(source.sourceId);
+     for(const source of sourceWarnings){
+      const old=mergedWarnings.get(source.sourceId);
+      mergedWarnings.set(source.sourceId,projectId&&old?.scope==='global'?{
+       ...source,projectIds:[...new Set([...old.projectIds,...source.projectIds])],
+      }:source);
+     }
+    }
+    return {issues:selection?(last?.issues??[]):issues,preview,projects:[...mergedRows.values()],sourceWarnings:[...mergedWarnings.values()],retryIssues:selection?issues:undefined};
+   });
    if(latest)refreshChart();
   }catch(e){
-   if(generation===loadGeneration.current)setRefreshResult({projects:[],issues:[errorMessage(e)]});
+   if(generation===loadGeneration.current)setRefreshResult(last=>selection&&last?{...last,retryIssues:[errorMessage(e)]}:{projects:[],issues:[errorMessage(e)]});
   }finally{
    manualRefresh.current=false;
    if(generation===loadGeneration.current)setRefreshPhase('');
   }
+ }
+ function openSourceSettings(source:RefreshSourceResult){
+  setPage('settings');
+  setSelected(null);
+  setDocumentsOpen(true);
+  setDocumentRequest({sourceId:source.sourceId,location:source.location??'local',existingOnly:true});
  }
  function openRefreshReview(projectId:string){
   const project=snapshot?.projects.find(p=>p.id===projectId&&!p.archived);
@@ -499,7 +558,14 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  }
  function projectRefreshActions(projectId:string){
   const result=refreshResult?.projects.find(p=>p.projectId===projectId);
-  return result&&(result.review?.documents.length||result.issues.length||result.syncIssue||result.gitState==='failed')?<div className="project-actions"><RefreshActions result={result} disabled={Boolean(refreshPhase)||busy} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)}/></div>:null;
+  if(!result)return null;
+  const current=snapshot?.projects.find(p=>p.id===projectId)?.progressBasisId;
+  const basis=result.basisResults?.find(b=>b.basisId===current)?.status;
+  const notice=basis==='failed'?'공식 원문 확인 실패 · 마지막 반영값':basis==='review'?'변경 검토 필요':undefined;
+  return notice||result.review?.documents.length||result.issues.length||result.syncIssue||result.gitState==='failed'?<div className="project-actions">
+   {notice&&<span className="warning-text">{notice}</span>}
+   <RefreshActions result={result} disabled={Boolean(refreshPhase)||busy} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)}/>
+  </div>:null;
  }
  const projects=useMemo(()=>snapshot?.projects.filter(p=>!p.archived&&p.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()))??[],[snapshot,filter]);
  const activeProjects=snapshot?.projects.filter(p=>!p.archived)??[];const monitors=registry?.monitors.filter(m=>!m.archived)??[];
@@ -554,7 +620,11 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  return <div className="app-shell"><aside className="sidebar"><div className="brand"><div className="brand-mark"><Code2 size={23}/></div><span>DevDock</span></div><nav aria-label="주요 탐색">{pages.map(p=><button key={p.id} aria-current={page===p.id?'page':undefined} className={page===p.id?'selected':''} onClick={()=>{setPage(p.id);setSelected(null);setFilter('');}}><p.icon size={18}/><span>{p.label}</span>{p.id==='projects'&&<small>{activeProjects.length}</small>}</button>)}</nav><div className="sidebar-bottom"><div className="local-tag"><span className="local-dot"/>로컬 워크스페이스</div><div className="version">DevDock <span>v0.1.0</span></div></div></aside>
  <div className="main-shell"><header className="topbar"><div className="breadcrumb">워크스페이스 <ChevronRight size={13}/><strong>{title}</strong></div><div className="topbar-actions"><span className="sync"><i/>{snapshot?'화면 갱신 '+time(snapshot.now):'연결 확인 중'}</span><button className="icon-button" aria-label="지금 확인" title="데몬과 프로젝트 자료 새로고침" disabled={busy||Boolean(refreshPhase)} onClick={()=>void refreshWorkspace()}><RefreshCw size={16} className={refreshPhase?'spin':''} aria-hidden="true"/></button><div className="profile">D</div></div></header>
  <main><div className="page-heading"><div><div className="eyebrow">{new Date(snapshot?.now??Date.now()).toLocaleDateString('ko-KR',{year:'numeric',month:'long',day:'numeric',weekday:'long'})}</div><h1>{page==='overview'?'워크스페이스 개요':title}</h1><p>{page==='overview'?'프로젝트의 흐름과 지금 필요한 확인을 한곳에서 살펴보세요.':page==='projects'?'현재 작업과 검증 근거를 구분해 진행상황을 확인합니다.':page==='monitors'?'프로젝트에 필요한 관측 항목을 연결하고 관리합니다.':'근태 확인 시간과 로컬 연결을 관리합니다.'}</p></div>{(page==='overview'||page==='projects'||page==='monitors')&&<button className="primary-button" onClick={e=>{mutationTrigger.current=e.currentTarget;setBaseRevision(registry?.revision);setEditing(null);setMonitorKind('checklist');setForm(page==='monitors'?'monitor':'project');}}><Plus size={16}/>{page==='monitors'?'항목 추가':'프로젝트 연결'}</button>}</div>
- {(refreshPhase||refreshResult)&&<RefreshStatus phase={refreshPhase} result={refreshResult} onDismiss={()=>setRefreshResult(undefined)} onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)} showActions={page==='settings'||page==='monitors'||(page==='projects'&&Boolean(filter))}/>}
+ {(refreshPhase||refreshResult)&&<RefreshStatus phase={refreshPhase} result={refreshResult} disabled={busy} onDismiss={()=>setRefreshResult(undefined)}
+  onReview={openRefreshReview} onRetry={id=>void refreshWorkspace(id)} onSourceSettings={openSourceSettings}
+  onRetrySource={source=>void refreshWorkspace(undefined,{sourceIds:[source.sourceId]})}
+  onRetryBasis={(id,basis)=>void refreshWorkspace(id,{sourceIds:basis.sourceIds,basisId:basis.basisId,officialOnly:true})}
+  showActions={page==='settings'||page==='monitors'||(page==='projects'&&Boolean(filter))}/>}
  {snapshot?.verificationMode&&<div className="alert notice" role="status">검증 모드입니다. 실제 근태와 자동 시작 설정을 변경하지 않습니다.</div>}
  {subscriptionError&&<div className="alert error" role="alert">{subscriptionError}</div>}
  {loadError&&<div className="alert error" role="alert"><ShieldCheck size={17}/><span>{loadError}</span><button className="icon-button" aria-label="조회 오류 닫기" onClick={()=>setLoadError('')}><X size={15}/></button></div>}

@@ -87,6 +87,274 @@ fn change(dir: &tempfile::TempDir, engine: &Engine, document: &str) {
 }
 
 #[test]
+fn refresh_applies_confirmed_official_file_from_a_partial_source() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    knowledge
+        .save_progress_basis(basis("feature", &original), 0)
+        .unwrap();
+    knowledge
+        .activate_managed_progress("p", "feature", 1)
+        .unwrap();
+    let files = dir.path().join("documents");
+    fs::write(files.join(DOCUMENT), NEW).unwrap();
+    fs::write(files.join("reference.txt"), [0xff]).unwrap();
+
+    let refresh = knowledge
+        .execute_command(
+            json!({
+                "command":"refresh_project_sources","projectId":"p"
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(refresh["sources"][0]["state"], "partial");
+    let applied = knowledge
+        .execute_command(
+            json!({
+                "command":"sync_project_progress","projectId":"p","successfulSourceIds":[],
+                "observationId":refresh["observationId"]
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(applied["projects"][0]["updatedTasks"], 1);
+    assert_eq!(
+        applied["projects"][0]["basisResults"][0]["status"],
+        "updated"
+    );
+    let view = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(view["sourceFreshness"], "fresh");
+    assert_eq!(view["counts"]["reportedComplete"], 2);
+    assert_eq!(view["counts"]["verified"], 0);
+
+    let repeated = knowledge
+        .execute_command(
+            json!({
+                "command":"sync_project_progress","projectId":"p","successfulSourceIds":[],
+                "observationId":refresh["observationId"]
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(repeated["projects"][0]["updatedTasks"], 0);
+    assert_eq!(
+        knowledge.get_project_progress("p", None).unwrap()["revision"],
+        view["revision"]
+    );
+
+    fs::remove_file(files.join(DOCUMENT)).unwrap();
+    let missing = knowledge.execute_command(json!({
+        "command":"refresh_project_sources","projectId":"p","sourceIds":["s"],"officialOnly":true
+    }), false, false).unwrap();
+    let failed = knowledge
+        .execute_command(
+            json!({
+                "command":"sync_project_progress","projectId":"p","successfulSourceIds":[],
+                "observationId":missing["observationId"]
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(failed["projects"][0]["basisResults"][0]["status"], "failed");
+    let retained = &failed["projects"][0]["basisResults"][0]["retainedVersions"][0];
+    assert_eq!(retained["versionId"], view["basis"]["sourceVersionIds"][0]);
+    assert_eq!(retained["path"], DOCUMENT);
+    assert_eq!(
+        failed["projects"][0]["basisResults"][0]["lastConfirmedAt"],
+        applied["projects"][0]["basisResults"][0]["lastConfirmedAt"]
+    );
+    let still_visible = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(still_visible["sourceFreshness"], "stale");
+    assert_eq!(still_visible["revision"], view["revision"]);
+    assert_eq!(
+        still_visible["basis"]["sourceVersionIds"],
+        view["basis"]["sourceVersionIds"]
+    );
+    assert_eq!(still_visible["counts"], view["counts"]);
+}
+
+#[test]
+fn legacy_sync_cannot_apply_cached_bytes_after_official_only_failure() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    knowledge
+        .save_progress_basis(basis("feature", &original), 0)
+        .unwrap();
+    knowledge
+        .activate_managed_progress("p", "feature", 1)
+        .unwrap();
+    change(&dir, &engine, NEW);
+    fs::remove_file(dir.path().join("documents").join(DOCUMENT)).unwrap();
+
+    let failed = knowledge.execute_command(json!({
+        "command":"refresh_project_sources","projectId":"p","sourceIds":["s"],"officialOnly":true,"basisId":"feature"
+    }), false, false).unwrap();
+    assert_eq!(failed["sources"][0]["state"], "partial");
+    assert_eq!(
+        knowledge.source_states().unwrap()["sources"][0]["state"],
+        "online"
+    );
+    assert_eq!(sync(&engine, &["s"])["projects"][0]["updatedTasks"], 0);
+    assert_eq!(
+        knowledge.get_project_progress("p", None).unwrap()["basis"]["sourceVersionIds"],
+        json!([original])
+    );
+}
+
+#[test]
+fn a_missing_required_document_blocks_only_its_basis() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    let files = dir.path().join("documents");
+    let other_file = files.join("secondary-checklist.md");
+    fs::write(&other_file, OLD.replace("A0", "C0").replace("B04", "D04")).unwrap();
+    scan(&engine);
+    let documents = knowledge.list_project_documents("p", 0).unwrap();
+    let secondary = documents["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|doc| doc["path"] == "secondary-checklist.md")
+        .unwrap()["versionId"]
+        .clone();
+    let mut combined = basis("combined", &original);
+    let mut other_tasks = basis("unused", &original)["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for (task, id) in other_tasks.iter_mut().zip(["C01", "C02", "C03", "D04"]) {
+        task["taskId"] = json!(id);
+    }
+    combined["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .extend(other_tasks);
+    combined["sourceVersionIds"] = json!([original, secondary]);
+    knowledge.save_progress_basis(combined, 0).unwrap();
+    knowledge
+        .save_progress_basis(basis("feature", &original), 1)
+        .unwrap();
+    knowledge
+        .activate_managed_progress("p", "combined", 2)
+        .unwrap();
+
+    fs::write(files.join(DOCUMENT), NEW).unwrap();
+    fs::remove_file(other_file).unwrap();
+    let refresh = knowledge
+        .execute_command(
+            json!({
+                "command":"refresh_project_sources","projectId":"p"
+            }),
+            false,
+            false,
+        )
+        .unwrap();
+    let sync = knowledge.execute_command(json!({
+        "command":"sync_project_progress","projectId":"p","observationId":refresh["observationId"]
+    }), false, false).unwrap();
+    let statuses = sync["projects"][0]["basisResults"].as_array().unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|basis| basis["basisId"] == "combined")
+            .unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .find(|basis| basis["basisId"] == "feature")
+            .unwrap()["status"],
+        "updated"
+    );
+    let retained = knowledge
+        .get_project_progress("p", Some("combined"))
+        .unwrap();
+    assert_eq!(
+        retained["basis"]["sourceVersionIds"],
+        json!([original, secondary])
+    );
+    assert_eq!(retained["counts"]["reportedComplete"], 2);
+    assert_eq!(
+        knowledge
+            .get_project_progress("p", Some("feature"))
+            .unwrap()["counts"]["reportedComplete"],
+        2
+    );
+}
+
+#[test]
+fn an_unchanged_official_retry_records_its_basis_chart_after_slow_discovery() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    knowledge
+        .save_progress_basis(basis("feature", &original), 0)
+        .unwrap();
+    knowledge
+        .save_progress_basis(basis("another", &original), 1)
+        .unwrap();
+    knowledge
+        .activate_managed_progress("p", "feature", 2)
+        .unwrap();
+
+    let refresh = knowledge.execute_command(json!({
+        "command":"refresh_project_sources","projectId":"p","sourceIds":["s"],"officialOnly":true,"basisId":"feature"
+    }), false, false).unwrap();
+    let observation = refresh["observationId"].as_str().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("data").join("devdock.sqlite3")).unwrap();
+    let checked = (chrono::Utc::now() - chrono::Duration::seconds(40)).to_rfc3339();
+    assert_eq!(
+        db.execute(
+            "UPDATE document_official_observations SET checked_at=?1 WHERE observation_id=?2",
+            rusqlite::params![checked, observation],
+        )
+        .unwrap(),
+        1
+    );
+    let request =
+        json!({"command":"sync_project_progress","projectId":"p","observationId":observation});
+    for _ in 0..2 {
+        let sync = knowledge
+            .execute_command(request.clone(), false, false)
+            .unwrap();
+        assert_eq!(sync["projects"][0]["updatedTasks"], 0);
+        assert_eq!(
+            sync["projects"][0]["basisResults"][0]["status"],
+            "confirmed"
+        );
+    }
+    assert_eq!(
+        knowledge
+            .get_project_progress("p", Some("feature"))
+            .unwrap()["sourceFreshness"],
+        "fresh"
+    );
+    let history = db
+        .prepare("SELECT basis_id,reported FROM project_progress_points ORDER BY basis_id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(history, vec![("feature".to_owned(), 1)]);
+}
+
+#[test]
 fn updates_bound_status_and_history_once_without_verifying() {
     let (dir, engine, original) = fixture();
     let knowledge = engine.knowledge();

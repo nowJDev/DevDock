@@ -27,3 +27,14 @@
  border-top:1px solid var(--border);
 }
 .refresh-result-labels { flex:1 1 220px; }
+.refresh-source-warnings { margin:0; padding:0; list-style:none; }
+.refresh-source-warning { border-top:1px solid var(--border); padding:7px 0; }
+.refresh-source-warning > summary { cursor:pointer; }
+.refresh-source-warning[open] > summary { margin-bottom:6px; }
+.refresh-source-warning > .refresh-row-actions { margin-top:8px; }
+.refresh-source-problems { margin-block:4px; padding-inline-start:22px; }
+.refresh-source-problems ul { padding-inline-start:16px; }
+.refresh-source-problems code { margin-inline-end:8px; }
+.refresh-basis-warning { display:flex; align-items:center; flex-wrap:wrap; gap:8px; flex-basis:100%; }
+.refresh-retained-versions > summary { cursor:pointer; }
+.refresh-retained-versions > ul { margin-block:4px; padding-inline-start:16px; }

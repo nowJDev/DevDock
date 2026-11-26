@@ -5,6 +5,7 @@ pub mod history;
 pub mod jobs;
 pub mod models;
 pub mod nas_folder;
+mod official_observations;
 pub mod parser;
 pub mod progress;
 pub mod publish_files;

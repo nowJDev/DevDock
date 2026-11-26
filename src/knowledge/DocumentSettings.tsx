@@ -10,7 +10,7 @@ const states:Record<string,string>={online:'연결 정상',partial:'일부만 �
 const receiptState:Record<string,string>={published_verified:'완료 영수증 일치',devdockPending:'DevDock 게시 확인 필요',pending_final_verification:'최종 영수증 대기',prepared:'기존 게시 준비 중',conflict:'배치표와 영수증 불일치',unsupported:'지원하지 않는 배치표',unverifiedReceipt:'완료 영수증 확인 필요',unknown:'확인 전'};
 const message=(e:unknown)=>String(e).replace(/^Error: /,'');
 const stamp=(v?:string)=>v?new Date(v).toLocaleString('ko-KR',{hour12:false}):'아직 확인 전';
-export type DocumentSettingsRequest={projectId:string;location:DocumentSource['location'];sourceId?:string};
+export type DocumentSettingsRequest={projectId?:string;location:DocumentSource['location'];sourceId?:string;existingOnly?:boolean};
 function newSource(projectId?:string,location:DocumentSource['location']='local'):DocumentSource{
  return {sourceId:crypto.randomUUID(),scope:projectId?'project':'global',projectId:projectId??null,location,root:'',roles:location==='nas'?['dailyLog','checklist']:['handover'],enabled:true,include:[],exclude:[]};
 }
@@ -36,8 +36,8 @@ export default function DocumentSettings({api,projects,refreshVersion,editorRequ
  }
  useEffect(()=>{
   if(!editorRequest||!config)return;
-  const match=config.sources.find(item=>item.sourceId===editorRequest.sourceId&&item.projectId===editorRequest.projectId&&!item.archived);
-  edit(match??newSource(editorRequest.projectId,editorRequest.location),addButton.current,match?'path':'location');
+  const match=config.sources.find(item=>item.sourceId===editorRequest.sourceId&&(editorRequest.existingOnly||item.projectId===editorRequest.projectId)&&!item.archived);
+  if(match||!editorRequest.existingOnly)edit(match??newSource(editorRequest.projectId,editorRequest.location),addButton.current,match?'path':'location');
   onEditorRequestHandled?.();
  },[config,editorRequest,onEditorRequestHandled]);
  useLayoutEffect(()=>{

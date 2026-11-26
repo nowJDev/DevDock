@@ -1,7 +1,8 @@
 // 승인한 공식 원문 한 건의 작업 상태와 원문 연결을 함께 저장한다.
 use super::{
     auto_refresh::{
-        current_document, official_weekly_checklist, parse_tasks, same_structure, DocumentVersions,
+        current_document, official_weekly_checklist, parse_tasks, same_structure, Confirmation,
+        DocumentVersions,
     },
     err, jobs,
     models::SourceSpan,
@@ -64,7 +65,7 @@ pub(super) fn reviewed_input(
     }
     let previous = bindings[0].as_str().ok_or("invalid bound document")?;
     // 확인하지 않은 출처도 후보로 만들지 않지만, 별개 문서는 일반 가져오기에 남긴다.
-    let Some(document) = current_document(db, project, previous)? else {
+    let Some(document) = current_document(db, project, previous, Confirmation::Latest)? else {
         if same_document(db, previous, &inputs[0])? {
             return Err("reviewed_source_unavailable".into());
         }

@@ -174,6 +174,8 @@ impl KnowledgeService {
         {
             return Err("invalid import selection".into());
         }
+        let mut observation_id = None;
+        let mut online_sources = HashSet::new();
         if selection.recheck_sources || selection.source_refresh.is_some() {
             if selection.mode != "current" {
                 return Err("source recheck requires current progress mode".into());
@@ -187,7 +189,7 @@ impl KnowledgeService {
             if job["expectedProjectRevision"] != selection.expected_project_revision {
                 return Err("import_revision_conflict".into());
             }
-            let mut required_sources = HashSet::new();
+            let mut required_sources = Vec::new();
             for version in job["inputVersionIds"].as_array().ok_or("missing inputs")? {
                 let source = c.query_row(
                     "SELECT d.source_id FROM document_versions v JOIN documents d USING(document_id)
@@ -195,20 +197,31 @@ impl KnowledgeService {
                     [version.as_str().ok_or("invalid input version")?],
                     |row| row.get::<_, String>(0),
                 ).map_err(err)?;
-                required_sources.insert(source);
+                if !required_sources.contains(&source) {
+                    required_sources.push(source);
+                }
             }
             drop(c);
             let project = job["projectId"].as_str().ok_or("project missing")?;
-            let scanned = self.refresh_project_sources(Some(project))?;
-            if !required_sources.into_iter().all(|needed| {
-                scanned["sources"].as_array().is_some_and(|sources| {
-                    sources
-                        .iter()
-                        .any(|source| source["sourceId"] == needed && source["state"] == "online")
-                })
-            }) {
-                return Err("analysis_source_recheck_failed".into());
-            }
+            let scanned = self.refresh_project_sources_selected(
+                Some(project),
+                Some(&required_sources),
+                false,
+                None,
+            )?;
+            observation_id = Some(
+                scanned["observationId"]
+                    .as_str()
+                    .ok_or("analysis_source_recheck_failed")?
+                    .to_owned(),
+            );
+            online_sources = scanned["sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|source| source["state"] == "online")
+                .filter_map(|source| source["sourceId"].as_str().map(str::to_owned))
+                .collect();
         }
         let mut c = self.db()?;
         let tx = c
@@ -220,7 +233,12 @@ impl KnowledgeService {
         let job = apply_job(&tx, &selection)?;
         self.validate_job_current(&tx, &job)?;
         if selection.mode == "current" {
-            self.validate_current_progress_inputs(&tx, &job)?;
+            self.validate_progress_inputs_observed(
+                &tx,
+                &job,
+                observation_id.as_deref(),
+                &online_sources,
+            )?;
         }
         if job["expectedProjectRevision"] != selection.expected_project_revision {
             return Err("import_revision_conflict".into());

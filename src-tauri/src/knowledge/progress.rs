@@ -1,5 +1,10 @@
 // 진행 기준을 분리해 leaf 상태와 유효 근거를 집계하고 현재 변경 원장을 남긴다.
-use super::{err, jobs, models::SourceSpan, KnowledgeService, Result};
+use super::{
+    err, jobs,
+    models::SourceSpan,
+    official_observations::{self, Observation},
+    KnowledgeService, Result,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -507,80 +512,77 @@ impl KnowledgeService {
         else {
             return Ok(("unlinked", None));
         };
-        let states = self.source_states()?;
-        let mut checked = vec![];
+        let interval = super::store::config(c)?["nasIntervalSec"]
+            .as_i64()
+            .unwrap_or(30);
+        let mut checked = Vec::new();
         let mut covered = HashSet::new();
+        let mut changed = false;
         for id in versions {
-            let (source,latest,hash,seen):(String,String,String,Option<String>)=c.query_row("SELECT d.source_id,json_extract(d.payload,'$.sha256'),v.sha256,json_extract(d.payload,'$.lastSeenAt') FROM document_versions v JOIN documents d USING(document_id) WHERE v.version_id=?1",[id.as_str().ok_or("invalid version")?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(err)?;
-            if latest != hash {
-                return Ok(("unappliedChange", None));
-            }
-            let state = states["sources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["sourceId"] == source);
-            if seen.is_none()
-                || state.is_none_or(|s| {
-                    s["state"] != "online" || s["lastSuccessAt"].as_str() != seen.as_deref()
-                })
-            {
-                return Ok(("stale", None));
-            }
-            covered.insert(source);
-        }
-        for source in sources {
-            let Some(id) = source.as_str() else {
-                return Ok(("unlinked", None));
-            };
-            let payload: String = c
-                .query_row(
-                    "SELECT payload FROM document_sources WHERE source_id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            let config: Value = serde_json::from_str(&payload).map_err(err)?;
-            if config["enabled"] != true || config["archived"] == true {
-                return Ok(("stale", None));
-            }
-            if !covered.contains(id) {
-                return Ok(("unlinked", None));
-            }
-            let Some(state) = states["sources"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["sourceId"] == id)
+            let document = c.query_row(
+                "SELECT d.document_id, d.source_id, active.version_id, active.sha256, v.sha256,
+                        json_extract(s.payload,'$.location'),
+                        CASE WHEN json_extract(scan.payload,'$.state')='online'
+                             AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
+                             THEN json_extract(scan.payload,'$.lastSuccessAt') END
+                 FROM document_versions v
+                 JOIN documents d USING(document_id)
+                 JOIN document_versions active ON active.document_id=d.document_id
+                     AND active.sha256=json_extract(d.payload,'$.sha256')
+                 JOIN document_sources s USING(source_id)
+                 JOIN document_project_links l ON l.document_id=d.document_id AND l.project_id=?2
+                 LEFT JOIN document_scan_state scan USING(source_id)
+                 WHERE v.version_id=?1 AND l.review_state='accepted'
+                   AND json_extract(s.payload,'$.enabled')=1 AND json_extract(s.payload,'$.archived') IS NOT 1
+                   AND (json_extract(s.payload,'$.scope')='global'
+                        OR (json_extract(s.payload,'$.scope')='project' AND json_extract(s.payload,'$.projectId')=l.project_id))
+                   AND (l.method!='crossChecked'
+                        OR (json_extract(v.payload,'$.crossCheckedProject')=l.project_id
+                            AND json_extract(active.payload,'$.crossCheckedProject')=l.project_id))",
+                params![id.as_str(), basis["projectId"].as_str()],
+                |row| Ok((
+                    row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                )),
+            ).optional().map_err(err)?;
+            let Some((document, source, current_id, hash, applied_hash, location, legacy_at)) =
+                document
             else {
                 return Ok(("stale", None));
             };
-            if state["state"] != "online" {
-                return Ok(("stale", None));
+            if !sources.iter().any(|id| id == &source) {
+                return Ok(("unlinked", None));
             }
-            let Some(at) = state["lastSuccessAt"].as_str() else {
+            let (at, floor) =
+                match official_observations::observation(c, &document, &current_id, &hash, None)? {
+                    Observation::Confirmed(at) => {
+                        (Some(at), official_observations::MIN_FRESH_SECONDS)
+                    }
+                    Observation::Unrecorded => (legacy_at, 30),
+                    Observation::Invalid => (None, 30),
+                };
+            let Some(at) = at else {
                 return Ok(("stale", None));
             };
-            let interval = if config["location"] == "nas" {
-                super::store::config(c)?["nasIntervalSec"]
-                    .as_i64()
-                    .unwrap_or(30)
-            } else {
-                5
-            };
-            let valid_time = chrono::DateTime::parse_from_rfc3339(at)
-                .ok()
-                .is_some_and(|time| {
-                    let age = chrono::Utc::now().signed_duration_since(time).num_seconds();
-                    (-2..=interval.saturating_mul(3).max(30)).contains(&age)
-                });
-            if !valid_time {
+            let source_interval = if location == "nas" { interval } else { 5 };
+            if !official_observations::recent(&at, source_interval.saturating_mul(3).max(floor)) {
                 return Ok(("stale", None));
             }
-            checked.push(at.to_owned());
+            changed |= hash != applied_hash;
+            covered.insert(source);
+            checked.push(at);
         }
-        checked.sort();
-        Ok(("fresh", checked.first().cloned()))
+        if !sources
+            .iter()
+            .all(|source| source.as_str().is_some_and(|id| covered.contains(id)))
+        {
+            return Ok(("unlinked", None));
+        }
+        if changed {
+            return Ok(("unappliedChange", None));
+        }
+        Ok(("fresh", checked.into_iter().min()))
     }
     pub fn activate_managed_progress(
         &self,
@@ -599,6 +601,13 @@ impl KnowledgeService {
         self.get_project_progress(project, None)
     }
     pub fn record_observed_progress(&self) -> Result<Value> {
+        self.record_observed_progress_for(None)
+    }
+
+    pub(super) fn record_observed_progress_for(
+        &self,
+        scope: Option<&HashMap<String, HashSet<String>>>,
+    ) -> Result<Value> {
         let reg = self.engine.registry()?;
         let mut written = 0;
         for project in reg["projects"]
@@ -608,16 +617,26 @@ impl KnowledgeService {
             .filter(|p| p["archived"] != true)
         {
             let id = project["id"].as_str().ok_or("invalid project")?;
+            if scope.is_some_and(|selected| !selected.contains_key(id)) {
+                continue;
+            }
             if !self.is_managed_project(id)? {
                 continue;
             }
             let view = self.get_project_progress(id, None)?;
             for b in view["bases"].as_array().unwrap() {
+                let basis_id = b["basisId"].as_str().ok_or("basis missing")?;
+                if scope
+                    .and_then(|selected| selected.get(id))
+                    .is_some_and(|bases| !bases.contains(basis_id))
+                {
+                    continue;
+                }
                 let mut c = self.db()?;
                 let tx = c
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(err)?;
-                let b = load_basis(&tx, id, b["basisId"].as_str().ok_or("basis missing")?)?;
+                let b = load_basis(&tx, id, basis_id)?;
                 let (fresh, at) = self.basis_freshness(&tx, &b)?;
                 if fresh != "fresh" {
                     continue;

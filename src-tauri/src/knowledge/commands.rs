@@ -125,6 +125,10 @@ enum Command {
     },
     RefreshProjectSources {
         project_id: Option<String>,
+        source_ids: Option<Vec<String>>,
+        #[serde(default)]
+        official_only: bool,
+        basis_id: Option<String>,
     },
     ProjectRefreshChanges {
         #[serde(default)]
@@ -132,7 +136,9 @@ enum Command {
     },
     SyncProjectProgress {
         project_id: Option<String>,
+        #[serde(default)]
         successful_source_ids: Vec<String>,
+        observation_id: Option<String>,
     },
     AcknowledgeRefreshDocuments {
         project_id: String,
@@ -391,16 +397,29 @@ impl KnowledgeService {
             Command::ScanDocumentSources { source_ids, force } => {
                 self.scan_document_sources(&source_ids, force)
             }
-            Command::RefreshProjectSources { project_id } => {
-                self.refresh_project_sources(project_id.as_deref())
-            }
+            Command::RefreshProjectSources {
+                project_id,
+                source_ids,
+                official_only,
+                basis_id,
+            } => self.refresh_project_sources_selected(
+                project_id.as_deref(),
+                source_ids.as_deref(),
+                official_only,
+                basis_id.as_deref(),
+            ),
             Command::ProjectRefreshChanges { project_ids } => {
                 self.project_refresh_changes(&project_ids)
             }
             Command::SyncProjectProgress {
                 project_id,
                 successful_source_ids,
-            } => self.sync_project_progress(project_id.as_deref(), &successful_source_ids),
+                observation_id,
+            } => self.sync_project_progress_observed(
+                project_id.as_deref(),
+                &successful_source_ids,
+                observation_id.as_deref(),
+            ),
             Command::AcknowledgeRefreshDocuments {
                 project_id,
                 version_ids,

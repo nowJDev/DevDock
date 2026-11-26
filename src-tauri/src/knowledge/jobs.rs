@@ -1,5 +1,8 @@
 // Codex 연결 요청을 고정된 입력·출처·만료 lease로 검증하고 자동 실행하지 않는다.
-use super::{err, models::SourceSpan, now, parser, scanner::sha256, KnowledgeService, Result};
+use super::{
+    auto_refresh::Confirmation, err, models::SourceSpan, now, official_observations, parser,
+    scanner::sha256, KnowledgeService, Result,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -276,10 +279,28 @@ impl KnowledgeService {
         c: &Connection,
         job: &Value,
     ) -> Result<()> {
+        self.validate_progress_inputs_observed(c, job, None, &HashSet::new())
+    }
+
+    pub(super) fn validate_progress_inputs_observed(
+        &self,
+        c: &Connection,
+        job: &Value,
+        observation_id: Option<&str>,
+        online_sources: &HashSet<String>,
+    ) -> Result<()> {
+        let project = job["projectId"].as_str().ok_or("missing project")?;
+        if let Some(id) = observation_id {
+            official_observations::refresh_scope(c, id, Some(project))?;
+        }
         for version in job["inputVersionIds"].as_array().ok_or("missing inputs")? {
-            let usable: bool = c.query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM document_versions v
+            let version = version.as_str().ok_or("invalid input version")?;
+            let current = c.query_row(
+                "SELECT d.document_id, d.source_id, v.sha256,
+                        CASE WHEN json_extract(scan.payload,'$.state')='online'
+                             AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
+                             THEN json_extract(scan.payload,'$.lastSuccessAt') END
+                    FROM document_versions v
                     JOIN documents d USING(document_id)
                     JOIN document_project_links l USING(document_id)
                     JOIN document_sources source USING(source_id)
@@ -288,14 +309,32 @@ impl KnowledgeService {
                       AND (l.method!='crossChecked' OR json_extract(v.payload,'$.crossCheckedProject')=l.project_id)
                       AND v.sha256=json_extract(d.payload,'$.sha256')
                       AND json_extract(source.payload,'$.enabled')=1 AND json_extract(source.payload,'$.archived') IS NOT 1
-                      AND json_extract(scan.payload,'$.state')='online'
-                      AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
-                )",
-                params![version.as_str(), job["projectId"].as_str()],
-                |row| row.get(0),
-            ).map_err(err)?;
-            if !usable {
+                      AND (json_extract(source.payload,'$.scope')='global'
+                           OR (json_extract(source.payload,'$.scope')='project'
+                               AND json_extract(source.payload,'$.projectId')=l.project_id))",
+                params![version, project],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                          row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+            ).optional().map_err(err)?;
+            let Some((document, source, hash, legacy_at)) = current else {
                 return Err("analysis_source_version_conflict".into());
+            };
+            let verified = if official_observations::is_required(c, &source, project, &document)? {
+                observation_id
+                    .map_or(Confirmation::Latest, Confirmation::During)
+                    .checked_at(c, &document, version, &hash, legacy_at)?
+                    .is_some()
+            } else {
+                legacy_at.is_some()
+                    && (observation_id.is_none() || online_sources.contains(&source))
+            };
+            if !verified {
+                return Err(if observation_id.is_some() {
+                    "analysis_source_recheck_failed"
+                } else {
+                    "analysis_source_version_conflict"
+                }
+                .into());
             }
         }
         Ok(())

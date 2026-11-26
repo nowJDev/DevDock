@@ -25,15 +25,44 @@ export interface ProjectRefreshReview {
   mode: 'legacy' | 'managed';
   documents: DocumentVersion[];
 }
+export interface RefreshSourceProblem {
+  code: string;
+  path?: string;
+  actualBytes?: number;
+  limitBytes?: number;
+  message?: string;
+  official?: boolean;
+}
 export interface RefreshSourceResult {
   sourceId: string;
   state: string;
   projectIds: string[];
   reason?: string;
   name?: string;
+  scope?: DocumentSource['scope'];
+  location?: DocumentSource['location'];
+  projectId?: string | null;
+  problems?: RefreshSourceProblem[];
+  problemCount?: number;
+  problemCounts?: Record<string,number>;
+  historyError?: string | null;
+}
+export interface RefreshSourcesResult {
+  sources: RefreshSourceResult[];
+  observationId?: string;
+  historyError?: string | null;
+}
+export interface RefreshBasisResult {
+  basisId: string;
+  name?: string;
+  sourceIds: string[];
+  status: 'confirmed' | 'updated' | 'failed' | 'review';
+  reason?: string | null;
+  lastConfirmedAt?: string | null;
+  retainedVersions?: {versionId:string;sha256:string;capturedAt:string;path?:string|null}[];
 }
 export interface ProgressSyncResult {
-  projects: { projectId: string; updatedTasks: number; appliedDocuments: number; error?: string | null }[];
+  projects: { projectId: string; updatedTasks: number; appliedDocuments: number; error?: string | null; basisResults?: RefreshBasisResult[] }[];
   historyError?: string | null;
 }
 export type CandidateKind = 'workEntry' | 'historicalSnapshot' | 'currentTaskUpdate' | 'basisDefinition' | 'projectLink';

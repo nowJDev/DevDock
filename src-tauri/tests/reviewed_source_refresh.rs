@@ -157,6 +157,68 @@ fn changed_file_after_preview_blocks_apply() {
 }
 
 #[test]
+fn previously_bound_file_can_be_reviewed_as_an_ordinary_current_input() {
+    let f = Fixture::new();
+    let (old_input, _) = f.publish("# 통합\n- [x] W7-01. 빌드\n- [ ] W7-04. 반복 검증\n");
+    let replacement = f.path.with_file_name("current-checklist.md");
+    fs::write(
+        replacement,
+        "# 개발\n- [ ] W7-01. 빌드\n- [ ] W7-04. 반복 검증\n",
+    )
+    .unwrap();
+    f.knowledge.scan_document_sources(&[], true).unwrap();
+    let listed = f.knowledge.list_project_documents("p", 0).unwrap();
+    let next_id = listed["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|doc| doc["path"] == "current-checklist.md")
+        .unwrap()["versionId"]
+        .clone();
+    f.knowledge
+        .save_progress_basis(
+            json!({
+                "basisId":"dev","version":2,"projectId":"p","name":"개발","kind":"development",
+                "authoritativeSourceIds":["s"],"sourceVersionIds":[next_id],
+                "tasks":[{"taskId":"W7-01","title":"공식 빌드","revision":1,"state":"pending"},
+                         {"taskId":"W7-04","title":"공식 반복 검증","revision":1,"state":"pending"}]
+            }),
+            2,
+        )
+        .unwrap();
+
+    let job = f
+        .knowledge
+        .create_analysis_job(json!({"projectId":"p","basisId":"dev","inputVersionIds":[old_input]}))
+        .unwrap();
+    let id = job["jobId"].as_str().unwrap();
+    let parsed = f.knowledge.parse_analysis_job(id).unwrap();
+    let candidate = parsed["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| {
+            candidate["kind"] == "currentTaskUpdate"
+                && candidate["proposedChanges"]["taskId"] == "W7-01"
+        })
+        .unwrap()["candidateId"]
+        .as_str()
+        .unwrap();
+    f.knowledge
+        .review_import_candidate(id, candidate, "accepted", None, "원문 확인", 3)
+        .unwrap();
+    f.knowledge
+        .apply_import(json!({
+            "jobId":id,"candidateIds":[candidate],"expectedProjectRevision":3,
+            "idempotencyKey":"former-official-reference","mode":"current","recheckSources":true
+        }))
+        .unwrap();
+    let view = f.view();
+    assert_eq!(view["counts"]["reportedComplete"], 1);
+    assert_eq!(view["basis"]["sourceVersionIds"], json!([next_id]));
+}
+
+#[test]
 fn excluded_official_source_stays_pending_and_reference_acknowledgment_is_refused() {
     let f = Fixture::new();
     let (latest, preview) = f.publish("# 통합\n- [ ] W7-01. 빌드\n- [-] W7-04. 실기 대기\n");

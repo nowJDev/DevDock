@@ -87,6 +87,102 @@ fn partial_scan_never_deletes_and_invalid_utf8_is_explicit() {
         1
     );
 }
+
+#[test]
+fn refresh_prunes_unrelated_directories_and_preserves_include_prefixes() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,
+        "include":["docs/report","docs/nested/checklist.md"]
+    }), 1).unwrap();
+    let root = Path::new(&root);
+    fs::create_dir_all(root.join("docs/reports")).unwrap();
+    fs::create_dir_all(root.join("docs/nested")).unwrap();
+    fs::create_dir_all(root.join("docs/artefacts/a/b/c/d/e/f/g/h/i")).unwrap();
+    fs::write(root.join("docs/reports/a.md"), "retained prefix").unwrap();
+    fs::write(root.join("docs/nested/checklist.md"), "retained exact include").unwrap();
+
+    let result = knowledge.refresh_project_sources(Some("p")).unwrap();
+    assert_eq!(result["sources"][0]["state"], "online", "{result}");
+    let documents = knowledge.list_project_documents("p", 0).unwrap();
+    let mut paths: Vec<_> = documents["documents"].as_array().unwrap().iter()
+        .map(|item| item["path"].as_str().unwrap()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["docs/nested/checklist.md", "docs/reports/a.md"]);
+}
+
+#[test]
+fn refresh_reports_relative_paths_sizes_and_traversal_failures() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let root = Path::new(&root);
+    fs::create_dir_all(root.join("a/b/c/d/e/f/g/h/i/j")).unwrap();
+    fs::write(root.join("bad.md"), [0xff]).unwrap();
+    fs::File::create(root.join("large.json")).unwrap().set_len(2_097_153).unwrap();
+    let knowledge = engine.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    let result = knowledge.refresh_project_sources(Some("p")).unwrap();
+    let source = &result["sources"][0];
+    assert_eq!(source["state"], "partial");
+    assert_eq!(source["problemCount"], 3, "{source}");
+    let problems = source["problems"].as_array().unwrap();
+    let problem = |code: &str| problems.iter().find(|item| item["code"] == code).unwrap();
+    assert_eq!(problem("invalidUtf8")["path"], "bad.md");
+    assert_eq!(problem("depthLimit")["path"], "a/b/c/d/e/f/g/h/i");
+    assert_eq!(problem("fileLimit")["path"], "large.json");
+    assert_eq!(problem("fileLimit")["actualBytes"], 2_097_153);
+    assert_eq!(problem("fileLimit")["limitBytes"], 2_097_152);
+    let states = knowledge.source_states().unwrap();
+    assert_eq!(states["sources"][0]["problems"], source["problems"]);
+}
+
+#[test]
+fn refresh_reads_every_local_official_source_before_discovering_references() {
+    let (dir, engine, root) = fixture_with_location("local");
+    let first = Path::new(&root);
+    let second = dir.path().join("second");
+    fs::create_dir(&second).unwrap();
+    let knowledge = engine.knowledge().with_worker_executable(
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf(),
+    );
+    knowledge.upsert_document_source(json!({
+        "sourceId":"t","scope":"project","projectId":"p","location":"local",
+        "root":second,"roles":["checklist"],"enabled":true
+    }), 1).unwrap();
+    fs::write(first.join("s.md"), "- [ ] S01 첫 번째").unwrap();
+    fs::write(second.join("t.md"), "- [ ] T01 두 번째").unwrap();
+    knowledge.refresh_project_sources(Some("p")).unwrap();
+    let documents = knowledge.list_project_documents("p", 0).unwrap();
+    for (index, (source, task, title)) in [("s", "S01", "첫 번째"), ("t", "T01", "두 번째")].into_iter().enumerate() {
+        let document = documents["documents"].as_array().unwrap().iter()
+            .find(|item| item["sourceId"] == source).unwrap();
+        knowledge.save_progress_basis(json!({
+            "basisId":source,"version":1,"projectId":"p","name":title,"kind":"development",
+            "authoritativeSourceIds":[source],"sourceVersionIds":[document["versionId"]],
+            "tasks":[{"taskId":task,"title":title,"revision":1,"state":"pending"}]
+        }), index as i64).unwrap();
+    }
+    fs::write(first.join("bad-reference.txt"), [0xff]).unwrap();
+
+    let result = knowledge.refresh_project_sources(Some("p")).unwrap();
+    let reports = result["sources"].as_array().unwrap();
+    assert_eq!(reports[0]["state"], "partial", "{result}");
+    assert_eq!(reports[1]["state"], "online", "{result}");
+    let first_discovery = reports.iter().map(|item| item["checkedAt"].as_str().unwrap()).min().unwrap();
+    let db = rusqlite::Connection::open(engine.data_dir().join("devdock.sqlite3")).unwrap();
+    let (count, last_official): (i64, String) = db.query_row(
+        "SELECT COUNT(*), MAX(checked_at) FROM document_official_observations
+         WHERE observation_id=?1 AND sha256 IS NOT NULL",
+        [result["observationId"].as_str().unwrap()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(count, 2);
+    assert!(last_official.as_str() <= first_discovery);
+}
 #[test]
 fn offline_keeps_last_valid_cache() {
     let (_d, e, root) = fixture();

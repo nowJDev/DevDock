@@ -1,10 +1,10 @@
 // 문서를 별도 자식 프로세스로 읽고 불변 해시 캐시와 연결 상태를 보존한다.
-use super::{err, now, KnowledgeService, Result};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use super::{err, now, official_observations, KnowledgeService, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
@@ -16,12 +16,16 @@ const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_LEDGER_FILE: u64 = 4 * 1024 * 1024;
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
+const MAX_DEPTH: usize = 8;
+const MAX_ENTRIES: usize = 5000;
+const MAX_PROBLEMS: usize = 100;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const SCAN_BUSY: &str = "scan already running";
 const REFRESH_DELAYED: &str = "document_refresh_delayed";
 
+#[derive(Clone, Copy)]
 struct ScanRun<'a> {
     id: &'a str,
     revision: &'a Value,
@@ -29,6 +33,15 @@ struct ScanRun<'a> {
     force: bool,
     worker_timeout: Duration,
     deadline: Option<Instant>,
+    official_only: bool,
+    basis_scope: Option<(&'a str, &'a str)>,
+}
+
+struct ScanIngest<'a, 'b> {
+    run: &'a ScanRun<'b>,
+    required_paths: &'a [String],
+    rehashed: bool,
+    discovery_seed: Option<&'a Value>,
 }
 
 impl ScanRun<'_> {
@@ -132,6 +145,20 @@ fn excluded(path: &Path, source: &Value) -> bool {
     })
 }
 
+fn in_include_scope(relative: &str, source: &Value, ancestor: bool) -> bool {
+    source["include"].as_array().is_none_or(|includes| {
+        includes.is_empty()
+            || includes.iter().filter_map(Value::as_str).any(|entry| {
+                let prefix = entry.replace('\\', "/");
+                relative.starts_with(&prefix)
+                    || (ancestor
+                        && prefix
+                            .strip_prefix(relative)
+                            .is_some_and(|remaining| remaining.starts_with('/')))
+            })
+    })
+}
+
 fn eligible_document(path: &Path, relative: &str, source: &Value) -> bool {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or_default();
     ["md", "txt", "json"]
@@ -139,14 +166,7 @@ fn eligible_document(path: &Path, relative: &str, source: &Value) -> bool {
         .any(|s| extension.eq_ignore_ascii_case(s))
         // The NAS allocation map is control metadata and is read separately.
         && !(source["location"] == "nas" && relative == super::publish_files::MAP)
-        && !source["include"].as_array().is_some_and(|includes| {
-            !includes.is_empty()
-                && !includes.iter().any(|entry| {
-                    entry.as_str().is_some_and(|entry| {
-                        relative.starts_with(&entry.replace('\\', "/"))
-                    })
-                })
-        })
+        && in_include_scope(relative, source, false)
 }
 
 fn source_file_limit(relative: &str, source: &Value) -> u64 {
@@ -174,9 +194,9 @@ fn file_limit_error(path: &str, size: u64, limit: u64) -> String {
     format!("{path}: file limit ({size} bytes, limit {limit} bytes)")
 }
 
-fn read_bounded(file: fs::File, limit: u64) -> Result<Vec<u8>> {
+fn read_bounded(file: fs::File, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(err)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -188,7 +208,7 @@ fn read_verified_cache(path: &Path, size: u64, hash: &str) -> Result<String> {
     if file.metadata().map_err(err)?.len() != size {
         return Err("document cache length mismatch".into());
     }
-    let bytes = read_bounded(file, size)?;
+    let bytes = read_bounded(file, size).map_err(err)?;
     if bytes.len() as u64 != size {
         return Err("document cache length mismatch".into());
     }
@@ -205,40 +225,154 @@ fn modified(meta: &fs::Metadata) -> String {
         .map(|d| d.as_nanos().to_string())
         .unwrap_or_default()
 }
+fn is_redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+#[derive(Default)]
+struct ScanProblems {
+    count: usize,
+    by_code: BTreeMap<String, usize>,
+    details: Vec<Value>,
+    errors: Vec<String>,
+}
+
+impl ScanProblems {
+    fn add(&mut self, code: &str, path: &str, error: String, official: bool) {
+        self.add_detail(code, path, error, official, None);
+    }
+
+    fn add_detail(
+        &mut self,
+        code: &str,
+        path: &str,
+        error: String,
+        official: bool,
+        bounds: Option<(u64, u64)>,
+    ) {
+        self.count += 1;
+        *self.by_code.entry(code.to_owned()).or_default() += 1;
+        if self.details.len() >= MAX_PROBLEMS {
+            return;
+        }
+        let mut detail = json!({"code": code});
+        if !path.is_empty() {
+            detail["path"] = json!(path);
+        }
+        if official {
+            detail["official"] = json!(true);
+        }
+        if let Some((actual, limit)) = bounds {
+            detail["actualBytes"] = json!(actual);
+            detail["limitBytes"] = json!(limit);
+        }
+        self.details.push(detail);
+        self.errors.push(error);
+    }
+
+    fn io(&mut self, path: &str, error: &std::io::Error, official: bool) {
+        let code = match error.kind() {
+            std::io::ErrorKind::PermissionDenied => "accessDenied",
+            std::io::ErrorKind::NotFound if official => "missingFile",
+            _ => "io",
+        };
+        self.add(code, path, format!("{path}: {error}"), official);
+    }
+}
+
 struct Walker<'a> {
     root: &'a Path,
     stage: &'a Path,
     source: &'a Value,
     files: Vec<Value>,
-    errors: Vec<String>,
+    official_files: Vec<Value>,
+    official_paths: HashSet<String>,
+    problems: ScanProblems,
     entries: usize,
     bytes: u64,
     force: bool,
     known: &'a Value,
 }
+
 impl Walker<'_> {
+    fn report(&self, source_id: &str, publication: Value) -> Value {
+        json!({
+            "sourceId":source_id, "state":if self.problems.count == 0 {"online"} else {"partial"},
+            "files":self.files, "officialFiles":self.official_files, "errors":self.problems.errors,
+            "problems":self.problems.details, "problemCount":self.problems.count,
+            "problemCounts":self.problems.by_code,
+            "checkedAt":now(), "publication":publication, "bytesRead":self.bytes
+        })
+    }
+
+    fn reuse_checked_files(&mut self, seed: &Value, official_paths: &[Value]) -> Result<()> {
+        self.bytes = seed["bytesRead"].as_u64().unwrap_or(0);
+        if self.bytes > MAX_SCAN {
+            return Err("scan byte limit".into());
+        }
+        self.official_paths.extend(official_paths.iter().filter_map(Value::as_str).map(str::to_lowercase));
+        for file in seed["files"].as_array().into_iter().flatten() {
+            let mut cached = file.clone();
+            cached["unchanged"] = json!(true);
+            self.files.push(cached);
+        }
+        if seed["problems"].is_array() {
+            self.problems = ScanProblems {
+                count: seed["problemCount"].as_u64().unwrap_or(0) as usize,
+                by_code: serde_json::from_value(seed["problemCounts"].clone()).map_err(err)?,
+                details: seed["problems"].as_array().cloned().unwrap_or_default(),
+                errors: seed["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
+            };
+        } else if seed["state"] != "online" {
+            let code = match seed["state"].as_str() {
+                Some("offline") => "offline",
+                Some("denied") => "accessDenied",
+                Some("invalidRoot") => "invalidRoot",
+                Some("timeout") => "timeout",
+                Some("delayed") => "delayed",
+                _ => "io",
+            };
+            self.problems.add(
+                code, "", seed["error"].as_str().unwrap_or("official document check failed").to_owned(), true,
+            );
+        }
+        Ok(())
+    }
+
     fn walk(&mut self, dir: &Path, depth: usize) {
-        if depth > 8 {
-            self.errors.push("depth limit".into());
+        let relative = dir.strip_prefix(self.root).expect("scan directory under source root");
+        let directory = relative.to_string_lossy().replace('\\', "/");
+        if depth > MAX_DEPTH {
+            self.problems.add("depthLimit", &directory, "depth limit".into(), false);
             return;
         }
         let listing = match fs::read_dir(dir) {
             Ok(v) => v,
             Err(e) => {
-                self.errors.push(err(e));
+                self.problems.io(&directory, &e, false);
                 return;
             }
         };
         for item in listing {
-            self.entries += 1;
-            if self.entries > 5000 {
-                self.errors.push("entry limit".into());
+            if self.entries >= MAX_ENTRIES {
+                if self.entries == MAX_ENTRIES {
+                    self.problems.add("entryLimit", &directory, "entry limit".into(), false);
+                    self.entries += 1;
+                }
                 return;
             }
+            self.entries += 1;
             let item = match item {
                 Ok(v) => v,
                 Err(e) => {
-                    self.errors.push(err(e));
+                    self.problems.io(&directory, &e, false);
                     continue;
                 }
             };
@@ -247,107 +381,137 @@ impl Walker<'_> {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if excluded(relative, self.source) {
+            let rel = relative.to_string_lossy().replace('\\', "/");
+            if excluded(relative, self.source) || !in_include_scope(&rel, self.source, true) {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                self.errors.push("metadata unavailable".into());
-                continue;
-            };
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if meta.file_attributes() & 0x400 != 0 {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.problems.io(&rel, &error, false);
                     continue;
                 }
-            }
-            if meta.file_type().is_symlink() {
+            };
+            if is_redirected(&meta) {
                 continue;
             }
             if meta.is_dir() {
                 self.walk(&path, depth + 1);
-                continue;
-            }
-            let rel = relative.to_string_lossy().replace('\\', "/");
-            if !eligible_document(relative, &rel, self.source) {
-                continue;
-            }
-            let file_limit = source_file_limit(&rel, self.source);
-            if meta.len() > file_limit {
-                self.errors.push(file_limit_error(&rel, meta.len(), file_limit));
-                continue;
-            }
-            let mtime = modified(&meta);
-            if !self.force
-                && self.known[&rel]["bytes"] == meta.len()
-                && self.known[&rel]["mtime"] == mtime
+            } else if meta.is_file()
+                && !self.official_paths.contains(&rel.to_lowercase())
+                && eligible_document(relative, &rel, self.source)
             {
-                self.files.push(json!({"path":rel,"unchanged":true,"sha256":self.known[&rel]["sha256"],"bytes":meta.len(),"mtime":mtime}));
-                continue;
-            }
-            if self.bytes + meta.len() > MAX_SCAN {
-                self.errors.push("scan byte limit".into());
-                return;
-            }
-            let remaining = MAX_SCAN - self.bytes;
-            let read = fs::File::open(&path)
-                .map_err(err)
-                .and_then(|file| read_bounded(file, file_limit.min(remaining)));
-            match read {
-                Ok(bytes) => {
-                    let size = bytes.len() as u64;
-                    let after = fs::metadata(&path).ok();
-                    self.bytes += size.min(remaining);
-                    if size > file_limit {
-                        let actual = after.as_ref().map_or(size, |meta| meta.len().max(size));
-                        self.errors.push(file_limit_error(&rel, actual, file_limit));
-                        continue;
-                    }
-                    if size > remaining {
-                        self.errors.push("scan byte limit".into());
-                        return;
-                    }
-                    if size != meta.len()
-                        || after.is_none_or(|after| {
-                            after.len() != meta.len() || modified(&after) != mtime
-                        })
-                    {
-                        self.errors.push(format!("{rel}: changing file"));
-                        continue;
-                    }
-                    if std::str::from_utf8(&bytes).is_err() {
-                        self.errors.push(format!("{rel}: invalid UTF-8"));
-                        continue;
-                    }
-                    let hash = sha256(&bytes);
-                    if let Err(e) = fs::write(self.stage.join(&hash), &bytes) {
-                        self.errors.push(err(e));
-                        continue;
-                    }
-                    self.files
-                        .push(json!({"path":rel,"sha256":hash,"bytes":bytes.len(),"mtime":mtime}));
+                if let Some(file) = self.read_file(&path, &rel, &meta, false) {
+                    self.files.push(file);
                 }
-                Err(e) => self.errors.push(format!("{rel}: {e}")),
             }
         }
     }
+
+    fn check_official_path(&mut self, relative: &str) -> Result<()> {
+        let path = relative_path(relative)?;
+        if !self.official_paths.insert(relative.to_lowercase()) {
+            return Ok(());
+        }
+        if excluded(&path, self.source) || !eligible_document(&path, relative, self.source) {
+            self.problems.add("excludedFile", relative, format!("{relative}: outside source configuration"), true);
+            return Ok(());
+        }
+        let mut target = self.root.to_path_buf();
+        let mut components = path.components().peekable();
+        while let Some(component) = components.next() {
+            target.push(component.as_os_str());
+            let meta = match fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    self.problems.io(relative, &error, true);
+                    return Ok(());
+                }
+            };
+            if is_redirected(&meta) || if components.peek().is_some() { !meta.is_dir() } else { !meta.is_file() } {
+                self.problems.add("invalidPath", relative, format!("{relative}: invalid document path"), true);
+                return Ok(());
+            }
+            if components.peek().is_none() {
+                if let Some(file) = self.read_file(&target, relative, &meta, true) {
+                    self.official_files.push(json!({"path": relative, "sha256": file["sha256"]}));
+                    self.files.push(file);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_file(&mut self, path: &Path, relative: &str, meta: &fs::Metadata, official: bool) -> Option<Value> {
+        let file_limit = source_file_limit(relative, self.source);
+        if meta.len() > file_limit {
+            self.problems.add_detail("fileLimit", relative, file_limit_error(relative, meta.len(), file_limit), official, Some((meta.len(), file_limit)));
+            return None;
+        }
+        let mtime = modified(meta);
+        if !official && !self.force
+            && self.known[relative]["bytes"] == meta.len()
+            && self.known[relative]["mtime"] == mtime
+        {
+            return Some(json!({"path":relative,"unchanged":true,"sha256":self.known[relative]["sha256"],"bytes":meta.len(),"mtime":mtime}));
+        }
+        let remaining = MAX_SCAN - self.bytes;
+        if meta.len() > remaining {
+            self.problems.add("scanByteLimit", relative, "scan byte limit".into(), official);
+            return None;
+        }
+        let read = fs::File::open(path).and_then(|file| read_bounded(file, file_limit.min(remaining)));
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.problems.io(relative, &error, official);
+                return None;
+            }
+        };
+        let size = bytes.len() as u64;
+        let after = fs::symlink_metadata(path).ok();
+        self.bytes += size.min(remaining);
+        if size > file_limit {
+            let actual = after.as_ref().map_or(size, |meta| meta.len().max(size));
+            self.problems.add_detail("fileLimit", relative, file_limit_error(relative, actual, file_limit), official, Some((actual, file_limit)));
+            return None;
+        }
+        if size > remaining {
+            self.problems.add("scanByteLimit", relative, "scan byte limit".into(), official);
+            return None;
+        }
+        if size != meta.len()
+            || after.is_none_or(|after| {
+                is_redirected(&after) || after.len() != meta.len() || modified(&after) != mtime
+            })
+        {
+            self.problems.add("changingFile", relative, format!("{relative}: changing file"), official);
+            return None;
+        }
+        if std::str::from_utf8(&bytes).is_err() {
+            self.problems.add("invalidUtf8", relative, format!("{relative}: invalid UTF-8"), official);
+            return None;
+        }
+        let hash = sha256(&bytes);
+        if let Err(error) = fs::write(self.stage.join(&hash), &bytes) {
+            self.problems.io(relative, &error, official);
+            return None;
+        }
+        Some(json!({"path":relative,"sha256":hash,"bytes":size,"mtime":mtime}))
+    }
 }
+
 pub fn run_scan_worker(request_path: &Path) -> Result<()> {
     let request = read_json(request_path)?;
     let stage = request_path.parent().ok_or("invalid staging")?;
+    let official_only = request["officialOnly"] == true;
     let mut sources = Vec::new();
     for source in request["sources"].as_array().ok_or("invalid sources")? {
         let root = Path::new(source["root"].as_str().ok_or("invalid root")?);
+        let source_id = source["sourceId"].as_str().ok_or("missing source")?;
         let state = match fs::symlink_metadata(root) {
             Ok(meta) => {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if meta.file_attributes() & 0x400 != 0 {
-                        return Err("reparse root unavailable".into());
-                    }
-                }
-                if !meta.is_dir() || meta.file_type().is_symlink() {
+                if !meta.is_dir() || is_redirected(&meta) {
                     Some("invalidRoot")
                 } else {
                     None
@@ -361,29 +525,45 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
         };
         if let Some(state) = state {
             sources.push(
-                json!({"sourceId":source["sourceId"],"state":state,"files":[],"checkedAt":now()}),
+                json!({"sourceId":source_id,"state":state,"files":[],"checkedAt":now()}),
             );
             continue;
         }
-        let known = &request["known"][source["sourceId"].as_str().unwrap_or("")];
+        let known = &request["known"][source_id];
         let mut w = Walker {
             root,
             stage,
             source,
             known,
             files: vec![],
-            errors: vec![],
+            official_files: vec![],
+            official_paths: HashSet::new(),
+            problems: ScanProblems::default(),
             entries: 0,
             bytes: 0,
             force: request["force"] == true,
         };
-        w.walk(root, 0);
-        let publication = if source["location"] == "nas" {
+        if let Some(official_paths) = request["officialPaths"][source_id].as_array() {
+            if let Some(seed) = request.get("officialSeed").filter(|value| value.is_object()) {
+                w.reuse_checked_files(seed, official_paths)?;
+            } else {
+                for value in official_paths.iter().take(MAX_ENTRIES) {
+                    w.check_official_path(value.as_str().ok_or("invalid official document path")?)?;
+                }
+                if official_paths.len() > MAX_ENTRIES {
+                    w.problems.add("entryLimit", "", "entry limit".into(), true);
+                }
+            }
+        }
+        if !official_only {
+            w.walk(root, 0);
+        }
+        let publication = if source["location"] == "nas" && !official_only {
             super::publish_files::receipt_status(root)
         } else {
             Value::Null
         };
-        sources.push(json!({"sourceId":source["sourceId"],"state":if w.errors.is_empty(){"online"}else{"partial"},"files":w.files,"errors":w.errors,"checkedAt":now(),"publication":publication}));
+        sources.push(w.report(source_id, publication));
     }
     write_json(
         &stage.join("result.json"),
@@ -432,7 +612,8 @@ fn wait_for_lock(data: &Path, location: &str, deadline: Instant) -> Result<fs::F
 }
 
 fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> Value {
-    let (state, detail) = match result {
+    let history_error = result.as_ref().ok().and_then(|value| value["historyError"].as_str()).map(str::to_owned);
+    let (state, detail, problems, problem_count, problem_counts, checked_at) = match result {
         Ok(value) => {
             let detail = value["error"].as_str().or_else(|| {
                 value["errors"].as_array()?.iter().find_map(Value::as_str)
@@ -440,10 +621,18 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
             (
                 value["state"].as_str().unwrap_or("error").to_owned(),
                 detail.map(str::to_owned),
+                value["problems"].clone(),
+                value["problemCount"].as_u64().or_else(|| {
+                    value["errors"].as_array().map(|items| items.len() as u64)
+                }),
+                value["problemCounts"].clone(),
+                value["checkedAt"].clone(),
             )
         }
-        Err(error) if error == SCAN_BUSY || error == REFRESH_DELAYED => ("delayed".into(), Some(error)),
-        Err(error) => ("error".into(), Some(error)),
+        Err(error) => (
+            if error == SCAN_BUSY || error == REFRESH_DELAYED { "delayed" } else { "error" }.into(),
+            Some(error), Value::Null, None, Value::Null, Value::Null,
+        ),
     };
     let reason = match state.as_str() {
         "online" => None,
@@ -461,14 +650,53 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
     };
     let mut report = json!({
         "sourceId":source["sourceId"],
+        "scope":source["scope"],
+        "location":source["location"],
         "state":state,
         "projectIds":projects
     });
+    if let Some(name) = source["root"].as_str().and_then(|root| Path::new(root).file_name()).and_then(|name| name.to_str()) {
+        report["name"] = if source["scope"] == "global"
+            && source["roles"].as_array().is_some_and(|roles| roles.iter().any(|role| role == "handover"))
+        {
+            json!(format!("공용 인수인계 ({name})"))
+        } else {
+            json!(name)
+        };
+    }
+    if checked_at.is_string() {
+        report["checkedAt"] = checked_at;
+    }
+    if state != "online" {
+        let diagnostic = match state.as_str() {
+            "offline" => "offline",
+            "denied" => "accessDenied",
+            "invalidRoot" => "invalidRoot",
+            "timeout" => "timeout",
+            "delayed" => "delayed",
+            _ if detail.as_deref() == Some("scan_config_conflict") => "configConflict",
+            _ => "io",
+        };
+        report["problems"] = if problems.as_array().is_some_and(|items| !items.is_empty()) {
+            problems
+        } else {
+            json!([{"code":diagnostic}])
+        };
+        report["problemCount"] = json!(problem_count.unwrap_or(1).max(1));
+        report["problemCounts"] = if problem_counts.is_object() {
+            problem_counts
+        } else {
+            json!({(diagnostic):report["problemCount"]})
+        };
+    }
     if let Some(reason) = reason {
         report["reason"] = json!(reason);
     }
     if let Some(detail) = detail {
         report["detail"] = json!(detail);
+    }
+    if let Some(error) = history_error {
+        report["historyError"] = json!(error);
     }
     report
 }
@@ -622,6 +850,8 @@ impl KnowledgeService {
             force,
             worker_timeout: timeout,
             deadline: None,
+            official_only: false,
+            basis_scope: None,
         };
         let all = std::thread::scope(|scope| {
             let handles: Vec<_> = ["local", "nas"]
@@ -642,7 +872,12 @@ impl KnowledgeService {
                         drop(scheduling);
                         subset
                             .into_iter()
-                            .map(|source| self.scan_source(source, run))
+                            .map(|source| {
+                                let c = self.db()?;
+                                let id = source["sourceId"].as_str().ok_or("missing source")?;
+                                let paths = official_observations::required_paths(&c, id)?;
+                                self.scan_source(source, run, &paths, None)
+                            })
                             .collect()
                     })
                 })
@@ -658,6 +893,19 @@ impl KnowledgeService {
     }
 
     pub fn refresh_project_sources(&self, project_id: Option<&str>) -> Result<Value> {
+        self.refresh_project_sources_selected(project_id, None, false, None)
+    }
+
+    pub fn refresh_project_sources_selected(
+        &self,
+        project_id: Option<&str>,
+        source_ids: Option<&[String]>,
+        official_only: bool,
+        basis_id: Option<&str>,
+    ) -> Result<Value> {
+        if basis_id.is_some() && (!official_only || project_id.is_none()) {
+            return Err("official basis retry requires a project".into());
+        }
         let requested_at = chrono::Utc::now();
         let started = Instant::now();
         let registry = self.engine.registry()?;
@@ -677,11 +925,14 @@ impl KnowledgeService {
         }
         let cfg = self.get_document_config()?;
         let linked_before = self.global_source_project_ids()?;
-        let sources: Vec<_> = cfg["sources"]
+        let mut sources: Vec<_> = cfg["sources"]
             .as_array()
             .ok_or("invalid document configuration")?
             .iter()
             .filter(|source| source["enabled"] == true && source["archived"] != true)
+            .filter(|source| {
+                source_ids.is_none_or(|ids| ids.iter().any(|id| source["sourceId"] == *id))
+            })
             .filter_map(|source| {
                 if source["scope"] == "global" {
                     // 전역 문서의 신규 프로젝트 연결은 스캔에서 확인한다.
@@ -699,6 +950,29 @@ impl KnowledgeService {
                 projects.iter().position(|p| *p == id).map(|i| (source, &projects[i..=i]))
             })
             .collect();
+        let mut required_paths = HashMap::new();
+        let c = self.db()?;
+        let basis_scope = project_id.zip(basis_id);
+        for (source, _) in &sources {
+            let id = source["sourceId"].as_str().ok_or("missing source")?;
+            let paths = if let Some((project, basis)) = basis_scope {
+                official_observations::required_basis_paths(&c, id, project, basis)?
+            } else {
+                official_observations::required_paths(&c, id)?
+            };
+            if !paths.is_empty() {
+                required_paths.insert(id, paths);
+            }
+        }
+        if official_only {
+            sources.retain(|(source, _)| {
+                source["sourceId"].as_str().is_some_and(|id| required_paths.contains_key(id))
+            });
+        }
+        sources.sort_by_key(|(source, _)| {
+            source["sourceId"].as_str().is_none_or(|id| !required_paths.contains_key(id))
+        });
+        drop(c);
         let executable = self.worker_executable()?;
         let job = Uuid::new_v4().to_string();
         let run = ScanRun {
@@ -708,6 +982,8 @@ impl KnowledgeService {
             force: true,
             worker_timeout: WORKER_TIMEOUT,
             deadline: Some(started + REFRESH_TIMEOUT),
+            official_only,
+            basis_scope,
         };
         let all = std::thread::scope(|scope| {
             let handles: Vec<_> = ["local", "nas"]
@@ -719,6 +995,7 @@ impl KnowledgeService {
                         .filter(|(source, _)| source["location"] == location)
                         .collect();
                     let run = &run;
+                    let required_paths = &required_paths;
                     scope.spawn(move || {
                         self.refresh_location(
                             location,
@@ -726,6 +1003,7 @@ impl KnowledgeService {
                             run,
                             requested_at,
                             started + REFRESH_TIMEOUT,
+                            required_paths,
                         )
                     })
                 })
@@ -750,7 +1028,16 @@ impl KnowledgeService {
                 }
             }
         }
-        Ok(json!({"sources":reports}))
+        official_observations::record_run(
+            &self.db()?,
+            &job,
+            cfg["revision"].as_i64().ok_or("invalid document config revision")?,
+            project_id,
+            source_ids,
+            basis_id,
+        )?;
+        let history_error = reports.iter().find_map(|report| report["historyError"].as_str());
+        Ok(json!({"sources":reports,"observationId":job,"historyError":history_error}))
     }
 
     fn global_source_project_ids(&self) -> Result<HashMap<String, HashSet<String>>> {
@@ -781,6 +1068,7 @@ impl KnowledgeService {
         run: &ScanRun<'_>,
         requested_at: chrono::DateTime<chrono::Utc>,
         lock_deadline: Instant,
+        required_paths: &HashMap<&str, Vec<String>>,
     ) -> Vec<Value> {
         if sources.is_empty() {
             return vec![];
@@ -801,11 +1089,33 @@ impl KnowledgeService {
         } else {
             first
         };
+        let _location_lock = match lock {
+            Ok(lock) => lock,
+            Err(error) => {
+                return sources.into_iter().map(|(source, projects)| {
+                    refresh_report(source, projects, Err(error.clone()))
+                }).collect();
+            }
+        };
         let recent = shared_scan.then(|| self.source_states().ok()).flatten();
+        let official_run = ScanRun { official_only: true, ..*run };
+        let mut official = HashMap::new();
+        for (source, _) in &sources {
+            let id = source["sourceId"].as_str().unwrap_or_default();
+            if let Some(required) = required_paths.get(id) {
+                official.insert(id, self.scan_source(source, &official_run, required, None));
+            }
+        }
         sources
             .into_iter()
             .map(|(source, projects)| {
-                let observed = recent.as_ref().and_then(|recent| {
+                let id = source["sourceId"].as_str().unwrap_or_default();
+                let required = required_paths.get(id).map_or(&[][..], Vec::as_slice);
+                let direct = official.remove(id);
+                if run.official_only {
+                    return refresh_report(source, projects, direct.unwrap_or_else(|| Err("official documents unavailable".into())));
+                }
+                let observed = recent.as_ref().filter(|_| required.is_empty()).and_then(|recent| {
                     recent["sources"].as_array()?.iter().find(|state| {
                         let after_request = |field: &str| {
                             state[field]
@@ -822,16 +1132,27 @@ impl KnowledgeService {
                 let outcome = if let Some(observed) = observed {
                     Ok(observed.clone())
                 } else {
-                    lock.as_ref()
-                        .map_err(Clone::clone)
-                        .and_then(|_| self.scan_source(source, run))
+                    let seed = direct.map(|result| match result {
+                        Ok(value) => value,
+                        Err(error) => json!({
+                            "state": if error == SCAN_BUSY || error == REFRESH_DELAYED { "delayed" } else { "error" },
+                            "error": error,
+                        }),
+                    });
+                    self.scan_source(source, run, required, seed.as_ref())
                 };
                 refresh_report(source, projects, outcome)
             })
             .collect()
     }
 
-    fn scan_source(&self, source: &Value, run: &ScanRun<'_>) -> Result<Value> {
+    fn scan_source(
+        &self,
+        source: &Value,
+        run: &ScanRun<'_>,
+        required_paths: &[String],
+        discovery_seed: Option<&Value>,
+    ) -> Result<Value> {
         run.timeout()?;
         let id = source["sourceId"].as_str().ok_or("missing source")?;
         let stage = self
@@ -865,51 +1186,59 @@ impl KnowledgeService {
             }
         }
         let request = json!({
-            "jobId":run.id,"revision":run.revision,"sources":[source],"known":known,"force":rehash
+            "jobId":run.id, "revision":run.revision, "sources":[source], "known":known,
+            "force":rehash, "officialOnly":run.official_only, "officialPaths":{ (id):required_paths },
+            "officialSeed":discovery_seed
         });
         let request_path = stage.join("request.json");
         write_json(&request_path, &request)?;
         let mut command = Command::new(run.executable);
         command.arg("--document-scan-worker").arg(request_path);
-        if let Err(error) = run_bounded(command, run.timeout()?) {
+        let worker_result = run_bounded(command, run.timeout()?);
+        let cache_deadline = Some(run.deadline.unwrap_or_else(|| Instant::now() + LOCK_WAIT));
+        if let Err(error) = worker_result {
             let state = if error == "document_worker_timeout" {
                 "timeout"
             } else {
                 "error"
             };
-            self.update_source_state(
-                id,
-                Some(json!({"state":state,"error":error,"checkedAt":now()})),
-                None,
-            )?;
-            return Ok(json!({"sourceId":id,"state":state,"error":error}));
+            let failure = json!({"sourceId":id,"state":state,"error":error,"checkedAt":now()});
+            self.record_scan_failure(id, run, &failure, discovery_seed.is_some())?;
+            return Ok(failure);
         }
         let result = read_json(&stage.join("result.json"))?;
-        if result["jobId"] != run.id
-            || result["sources"].as_array().map(Vec::len) != Some(1)
-            || result["sources"][0]["sourceId"] != id
-        {
+        if !Self::matches_scan(&result, id, run) {
             return Err("scan job mismatch".into());
         }
-        let cache_deadline = Some(run.deadline.unwrap_or_else(|| Instant::now() + LOCK_WAIT));
-        if let Err(error) = self.ingest_scan_result_before(&result, &stage, cache_deadline) {
+        if let Err(error) = self.ingest_scan_result_before(&result, &stage, cache_deadline, Some(ScanIngest {
+            run, required_paths, rehashed: rehash, discovery_seed,
+        })) {
             if error != "scan_config_conflict" && error != SCAN_BUSY {
-                self.update_source_state(
-                    id,
-                    Some(json!({"state":"error","error":error,"checkedAt":now()})),
-                    None,
+                self.record_scan_failure(
+                    id, run, &json!({"state":"error","error":error,"checkedAt":now()}), discovery_seed.is_some(),
                 )?;
             }
             return Err(error);
         }
-        if rehash {
-            self.update_source_state(id, None, Some(now()))?;
+        let mut source = result["sources"][0].clone();
+        if !run.official_only {
+            if let Err(error) = self.record_observed_progress() {
+                source["historyError"] = json!(error);
+            }
         }
-        Ok(result["sources"][0].clone())
+        Ok(source)
+    }
+
+    fn matches_scan(result: &Value, source_id: &str, run: &ScanRun<'_>) -> bool {
+        result["jobId"] == run.id
+            && result["revision"] == *run.revision
+            && result["sources"].as_array().map(Vec::len) == Some(1)
+            && result["sources"][0]["sourceId"] == source_id
     }
 
     pub fn ingest_scan_result(&self, v: Value, stage: &Path) -> Result<Value> {
-        self.ingest_scan_result_before(&v, stage, None)?;
+        self.ingest_scan_result_before(&v, stage, None, None)?;
+        self.record_observed_progress()?;
         Ok(v)
     }
 
@@ -918,6 +1247,7 @@ impl KnowledgeService {
         v: &Value,
         stage: &Path,
         deadline: Option<Instant>,
+        observation: Option<ScanIngest<'_, '_>>,
     ) -> Result<()> {
         let cfg = self.get_document_config()?;
         if v["revision"] != cfg["revision"] {
@@ -936,6 +1266,7 @@ impl KnowledgeService {
             .map(|m| m.len())
             .sum::<u64>();
         let mut prepared = vec![];
+        let mut checked_paths = Vec::new();
         let mut seen = HashSet::new();
         let mut staged_sizes = HashMap::new();
         for s in v["sources"].as_array().ok_or("invalid scan result")? {
@@ -951,6 +1282,23 @@ impl KnowledgeService {
                 Some("online" | "partial" | "offline" | "denied" | "invalidRoot")
             ) {
                 return Err("invalid source state".into());
+            }
+            let mut reported = HashMap::new();
+            if let Some(scan) = &observation {
+                if let Some(seed) = scan.discovery_seed {
+                    let already_read = seed["bytesRead"].as_u64().unwrap_or(0);
+                    if already_read > MAX_SCAN {
+                        return Err("scan byte limit".into());
+                    }
+                    staged_sizes.insert(sid, already_read);
+                }
+                for entry in s["officialFiles"].as_array().into_iter().flatten() {
+                    let path = entry["path"].as_str().ok_or("missing checked path")?;
+                    let hash = entry["sha256"].as_str().ok_or("missing checked hash")?;
+                    if scan.discovery_seed.is_some() || !scan.required_paths.iter().any(|item| item == path) || reported.insert(path, hash).is_some() {
+                        return Err("unexpected official observation".into());
+                    }
+                }
             }
             for f in s["files"].as_array().ok_or("invalid scan files")? {
                 let path = f["path"].as_str().ok_or("missing relative path")?;
@@ -973,6 +1321,25 @@ impl KnowledgeService {
                 if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err("invalid hash".into());
                 }
+                if let Some(reported_hash) = reported.remove(path) {
+                    if reported_hash != hash || f["unchanged"] == true {
+                        return Err("official observation does not match staged file".into());
+                    }
+                    checked_paths.push(path.to_owned());
+                } else if observation.as_ref().is_some_and(|scan| scan.run.official_only) {
+                    return Err("unrelated file in official scan".into());
+                }
+                if let Some(scan) = &observation {
+                    if let Some(seed) = scan.discovery_seed {
+                        if scan.required_paths.iter().any(|item| item.eq_ignore_ascii_case(path))
+                            && (f["unchanged"] != true || !seed["files"].as_array().is_some_and(|files| {
+                                files.iter().any(|file| file["path"] == path && file["sha256"] == hash && file["bytes"] == size)
+                            }))
+                        {
+                            return Err("discovery file does not match checked official file".into());
+                        }
+                    }
+                }
                 let target = cache.join(hash);
                 if f["unchanged"] != true {
                     let file = fs::File::open(stage.join(hash)).map_err(err)?;
@@ -987,7 +1354,7 @@ impl KnowledgeService {
                     if *source_bytes + actual > MAX_SCAN {
                         return Err(format!("{path}: scan byte limit"));
                     }
-                    let bytes = read_bounded(file, limit.min(MAX_SCAN - *source_bytes))?;
+                    let bytes = read_bounded(file, limit.min(MAX_SCAN - *source_bytes)).map_err(err)?;
                     let read_size = bytes.len() as u64;
                     if read_size > limit {
                         let actual = fs::metadata(stage.join(hash))
@@ -1024,8 +1391,13 @@ impl KnowledgeService {
                     return Err("unchanged cache missing".into());
                 }
                 let mut record = f.clone();
-                record["lastSeenAt"] = s["checkedAt"].clone();
+                if !observation.as_ref().is_some_and(|scan| scan.run.official_only) {
+                    record["lastSeenAt"] = s["checkedAt"].clone();
+                }
                 prepared.push((sid, source, record, target, size));
+            }
+            if !reported.is_empty() {
+                return Err("official observation missing staged file".into());
             }
         }
         let mut c = self.db()?;
@@ -1047,7 +1419,16 @@ impl KnowledgeService {
                 .optional()
                 .map_err(err)?;
             let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-            tx.execute("INSERT INTO documents VALUES(?1,?2,?3,?4) ON CONFLICT(source_id,normalized_path) DO UPDATE SET payload=excluded.payload",params![id,sid,normalized,f.to_string()]).map_err(err)?;
+            tx.execute(
+                "INSERT INTO documents VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(source_id,normalized_path) DO UPDATE SET payload=CASE
+                    WHEN json_extract(excluded.payload,'$.lastSeenAt') IS NULL
+                      AND json_extract(documents.payload,'$.lastSeenAt') IS NOT NULL
+                      AND json_extract(excluded.payload,'$.sha256')=json_extract(documents.payload,'$.sha256')
+                    THEN json_set(excluded.payload,'$.lastSeenAt',json_extract(documents.payload,'$.lastSeenAt'))
+                    ELSE excluded.payload END",
+                params![id,sid,normalized,f.to_string()],
+            ).map_err(err)?;
             let hash = f["sha256"].as_str().unwrap();
             let body = read_verified_cache(&target, size, hash)
                 .map_err(|error| format!("{path}: {error}"))?;
@@ -1106,21 +1487,68 @@ impl KnowledgeService {
                 }
             }
         }
-        tx.commit().map_err(err)?;
         for s in v["sources"].as_array().unwrap() {
-            self.update_source_state(s["sourceId"].as_str().unwrap(), Some(s.clone()), None)?;
+            let id = s["sourceId"].as_str().unwrap();
+            if let Some(scan) = &observation {
+                if scan.discovery_seed.is_none() {
+                    Self::store_official_observation(&tx, id, scan.run, s, &checked_paths)?;
+                }
+                if !scan.run.official_only {
+                    Self::update_source_state(&tx, id, s, scan.rehashed)?;
+                }
+            } else {
+                Self::update_source_state(&tx, id, s, false)?;
+            }
         }
-        self.record_observed_progress()?;
+        tx.commit().map_err(err)?;
         Ok(())
     }
-    fn update_source_state(
+
+    fn store_official_observation(
+        db: &Connection,
+        id: &str,
+        run: &ScanRun<'_>,
+        source: &Value,
+        checked_paths: &[String],
+    ) -> Result<()> {
+        let revision = run.revision.as_i64().ok_or("invalid document config revision")?;
+        let checked_at = source["checkedAt"].as_str().ok_or("scan timestamp missing")?;
+        if let Some((project, basis)) = run.basis_scope {
+            official_observations::record_basis_source(
+                db, id, run.id, revision, checked_at, checked_paths, project, basis,
+            )
+        } else {
+            official_observations::record_source(db, id, run.id, revision, checked_at, checked_paths)
+        }
+    }
+
+    fn record_scan_failure(
         &self,
         id: &str,
-        value: Option<Value>,
-        hash_at: Option<String>,
+        run: &ScanRun<'_>,
+        failure: &Value,
+        discovery_after_official: bool,
     ) -> Result<()> {
-        let c = self.db()?;
-        c.execute_batch("CREATE TABLE IF NOT EXISTS document_scan_state(source_id TEXT PRIMARY KEY REFERENCES document_sources(source_id) ON DELETE RESTRICT,payload TEXT NOT NULL)").map_err(err)?;
+        let mut c = self.db()?;
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate).map_err(err)?;
+        if super::store::config(&tx)?["revision"] != *run.revision {
+            return Err("scan_config_conflict".into());
+        }
+        if !discovery_after_official {
+            Self::store_official_observation(&tx, id, run, failure, &[])?;
+        }
+        if !run.official_only {
+            Self::update_source_state(&tx, id, failure, false)?;
+        }
+        tx.commit().map_err(err)
+    }
+
+    fn update_source_state(
+        c: &Connection,
+        id: &str,
+        value: &Value,
+        rehashed: bool,
+    ) -> Result<()> {
         let old: Option<String> = c
             .query_row(
                 "SELECT payload FROM document_scan_state WHERE source_id=?1",
@@ -1135,29 +1563,30 @@ impl KnowledgeService {
             .transpose()
             .map_err(err)?
             .unwrap_or(json!({"sourceId":id}));
-        if let Some(v) = value {
-            state["state"] = v["state"].clone();
-            state["checkedAt"] = v["checkedAt"].clone();
-            state["errors"] = v
-                .get("errors")
-                .cloned()
-                .unwrap_or_else(|| json!([v["error"]]));
-            if v["publication"].is_object() {
-                state["publication"] = v["publication"].clone();
-            }
-            if v["state"] == "online" {
-                state["lastSuccessAt"] = v["checkedAt"].clone();
-                state["failures"] = json!(0);
-            } else {
-                let n = state["failures"].as_u64().unwrap_or(0) + 1;
-                state["failures"] = json!(n);
-                state["nextRetryAt"] = json!((chrono::Utc::now()
-                    + chrono::Duration::seconds([30, 60, 120, 300][(n as usize - 1).min(3)]))
-                .to_rfc3339());
-            }
+        state["state"] = value["state"].clone();
+        state["checkedAt"] = value["checkedAt"].clone();
+        state["errors"] = value.get("errors").cloned().unwrap_or_else(|| json!([value["error"]]));
+        state["problems"] = value["problems"].clone();
+        state["problemCount"] = value["problemCount"].clone();
+        state["problemCounts"] = value["problemCounts"].clone();
+        if value["publication"].is_object() {
+            state["publication"] = value["publication"].clone();
         }
-        if let Some(at) = hash_at {
-            state["lastHashAt"] = json!(at)
+        if value["state"] == "online" {
+            state["lastSuccessAt"] = value["checkedAt"].clone();
+            state["failures"] = json!(0);
+            if let Some(fields) = state.as_object_mut() {
+                fields.remove("nextRetryAt");
+            }
+        } else {
+            let n = state["failures"].as_u64().unwrap_or(0) + 1;
+            state["failures"] = json!(n);
+            state["nextRetryAt"] = json!((chrono::Utc::now()
+                + chrono::Duration::seconds([30, 60, 120, 300][(n as usize - 1).min(3)]))
+                .to_rfc3339());
+        }
+        if rehashed {
+            state["lastHashAt"] = json!(now());
         }
         c.execute("INSERT INTO document_scan_state VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload",params![id,state.to_string()]).map_err(err)?;
         Ok(())
