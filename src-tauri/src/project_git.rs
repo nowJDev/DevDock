@@ -444,11 +444,20 @@ mod tests {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
                 let mut request = String::new();
-                BufReader::new(&stream).read_line(&mut request).unwrap();
+                let mut reader = BufReader::new(&stream);
+                reader.read_line(&mut request).unwrap();
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
                 let body = if request.contains("/info/refs") {
                     &advertised
                 } else {
