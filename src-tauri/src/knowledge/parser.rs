@@ -309,7 +309,11 @@ pub fn parse_document(version: &str, hash: &str, text: &str, path: &str) -> Resu
                 feature_table = None;
                 continue;
             }
-            if cells.starts_with(&["ID", "기능", "코드", "수락", "주차"]) {
+            if matches!(
+                cells.as_slice(),
+                ["ID", "기능", "코드", "수락", "주차", ..]
+                    | ["ID", "기능", "코드", "수락", "검증", "주차", ..]
+            ) {
                 feature_table = Some((cells.len(), true));
                 continue;
             }

@@ -424,6 +424,9 @@ impl KnowledgeService {
             .iter()
             .filter_map(|task| task["taskId"].as_str().map(|id| (id, &task["title"])))
             .collect();
+        let source_states_unchanged = expected_tasks
+            .values()
+            .all(|(before, after)| before["state"] == after["state"]);
         let mut changed = Vec::new();
         for task in tasks {
             let id = task["taskId"].as_str().ok_or("invalid task id")?;
@@ -436,7 +439,7 @@ impl KnowledgeService {
             {
                 return Ok((BasisPlan::Review, checked_at));
             }
-            if task["state"] == after["state"] {
+            if source_states_unchanged || task["state"] == after["state"] {
                 continue;
             }
             if task["state"] != before["state"] || progress::verified(task) {

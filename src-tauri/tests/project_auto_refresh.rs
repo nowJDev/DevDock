@@ -652,3 +652,50 @@ fn preserves_a_manual_title_or_state_even_when_other_source_rows_changed() {
         assert_eq!(view["revision"], 3);
     }
 }
+
+#[test]
+fn refresh_reads_feature_tables_with_a_verification_column() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine.knowledge();
+    knowledge.save_progress_basis(basis("feature", &original), 0).unwrap();
+    knowledge.activate_managed_progress("p", "feature", 1).unwrap();
+    let revised = "| ID | 기능 | 코드 | 수락 | 검증 | 주차 |\n\
+        | --- | --- | --- | --- | --- | --- |\n\
+        | A01 | 메뉴 | 반영 | 수락 | 완료 | W1 |\n\
+        | A02 | 탐색 | 반영 | 수락 | 완료 | W1 |\n\
+        | A03 | 표시 | 부분 | 미수락 | 완료 | W1 |\n\
+        | B04 | 구기능 | 제거·대체 | 미수락 | 대기 | W1 |";
+    change(&dir, &engine, revised);
+
+    let result = sync(&engine, &["s"]);
+    assert_eq!(result["projects"][0]["updatedTasks"], 1);
+    let view = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(view["basis"]["sourceVersionIds"], json!([version(&engine)]));
+    assert_eq!(view["counts"]["reportedComplete"], 2);
+    assert_eq!(view["counts"]["verified"], 0);
+}
+
+#[test]
+fn refresh_rebinds_equivalent_feature_tables_with_manual_progress() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine.knowledge();
+    knowledge.save_progress_basis(basis("feature", &original), 0).unwrap();
+    knowledge.activate_managed_progress("p", "feature", 1).unwrap();
+    knowledge
+        .update_progress_task(
+            "p", "feature", 1, "A03",
+            json!({"state":"reportedComplete","expectedTaskRevision":1}), 2,
+        )
+        .unwrap();
+    let before = knowledge.get_project_progress("p", None).unwrap();
+    change(&dir, &engine, &format!("{OLD}\n\n## 검증 메모\n로컬 검증 결과를 추가했다."));
+
+    let result = sync(&engine, &["s"]);
+    assert_eq!(result["projects"][0]["appliedDocuments"], 1);
+    assert_eq!(result["projects"][0]["updatedTasks"], 0);
+    let after = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(after["basis"]["sourceVersionIds"], json!([version(&engine)]));
+    assert_eq!(after["basis"]["tasks"], before["basis"]["tasks"]);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(after["sourceFreshness"], "fresh");
+}
