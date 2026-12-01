@@ -29,7 +29,7 @@
 .refresh-result-labels { flex:1 1 220px; }
 .refresh-source-warnings { margin:0; padding:0; list-style:none; }
 .refresh-source-warning { border-top:1px solid var(--border); padding:7px 0; }
-.refresh-source-warning > summary { cursor:pointer; }
+.refresh-source-warning summary { cursor:pointer; }
 .refresh-source-warning[open] > summary { margin-bottom:6px; }
 .refresh-source-warning > .refresh-row-actions { margin-top:8px; }
 .refresh-source-problems { margin-block:4px; padding-inline-start:22px; }

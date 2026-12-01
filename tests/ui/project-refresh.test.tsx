@@ -136,7 +136,12 @@ it('groups shared collection problems and retries the selected source without re
    const shared={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'local',projectIds:[project.id,'other']};
    return args?.sourceIds
     ?{sources:[{...shared,state:'online',problems:[]}]} as T
-    :{sources:[{...shared,state:'partial',problemCount:3,problemCounts:{fileLimit:2,depthLimit:1},problems:[{code:'fileLimit',path:'draft/profile.json',actualBytes:3_145_728,limitBytes:2_097_152}]},
+    :{sources:[{...shared,state:'partial',problemCount:6,problemCounts:{fileLimit:5,depthLimit:1},problems:[
+     {code:'fileLimit',path:'draft/profile.json',actualBytes:3_145_728,limitBytes:2_097_152},
+     {code:'fileLimit',path:'draft/second.json'},
+     {code:'fileLimit',path:'draft/third.json'},
+     {code:'fileLimit',path:'draft/fourth.json'},
+    ]},
       {sourceId:'records',name:'프로젝트 참고 자료',scope:'project',location:'nas',projectIds:['other'],state:'offline',problems:[{code:'offline'}]}]} as T;
   }
   if(command==='sync_project_progress'||command==='project_refresh_changes')return {projects:[]} as T;
@@ -153,11 +158,22 @@ it('groups shared collection problems and retries the selected source without re
  expect(within(summary).getAllByText(/공용 인수인계.*관련 프로젝트 2개/)).toHaveLength(1);
  expect(within(summary).queryByText('읽기 실패')).not.toBeInTheDocument();
  fireEvent.click(within(summary).getByText(/공용 인수인계.*관련 프로젝트 2개/));
- expect(within(summary).getByText('draft/profile.json')).toBeVisible();
+ const firstPath=within(summary).getByText('draft/profile.json');
+ expect(firstPath).toBeVisible();
+ const retry=within(summary).getByRole('button',{name:'공용 인수인계 소스 다시 확인'});
+ const settings=within(summary).getByRole('button',{name:'공용 인수인계 소스 설정'});
+ expect(retry.compareDocumentPosition(firstPath)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+ expect(settings.compareDocumentPosition(firstPath)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+ expect(within(summary).getByText('draft/third.json')).toBeVisible();
+ expect(within(summary).getByText('draft/fourth.json')).not.toBeVisible();
+ fireEvent.click(within(summary).getByText('경로 1개 더 보기'));
+ expect(within(summary).getByText('draft/fourth.json')).toBeVisible();
  expect(within(summary).getByText(/3 MiB.*2 MiB/)).toBeVisible();
- expect(within(summary).getByText('파일 크기 한도 초과 · 2건')).toBeVisible();
+ expect(within(summary).getByText('파일 크기 한도 초과 · 5건')).toBeVisible();
+ expect(within(summary).getByText('폴더 깊이 한도 초과 · 1건')).toBeVisible();
+ expect(within(summary).getByText('상세 표시 외 2건')).toBeVisible();
  expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
- fireEvent.click(within(summary).getByRole('button',{name:'공용 인수인계 소스 다시 확인'}));
+ fireEvent.click(retry);
  summary=await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(summary).queryByText(/공용 인수인계/)).not.toBeInTheDocument();
  expect(within(summary).getByText(/프로젝트 참고 자료/)).toBeVisible();

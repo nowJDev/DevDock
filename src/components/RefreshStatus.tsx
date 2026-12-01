@@ -69,19 +69,25 @@ function SourceWarning({source,disabled,onRetry,onSettings}:{
  return <li><details className="refresh-source-warning">
   <summary className="warning-text">{name} {sourceStates[source.state]??'수집 확인 필요'}{related?` · 관련 프로젝트 ${related}개`:''}</summary>
   {source.reason&&<p>{source.reason}</p>}
-  {groups.size>0&&<ul className="refresh-source-problems">{[...groups].map(([code,problems])=>{
-   const count=source.problemCounts?.[code]??problems.length;
-   const examples=problems.filter(problem=>problem.path||problem.actualBytes!==undefined||problem.limitBytes!==undefined);
-   return <li key={code}>
-    <strong>{problemLabels[code]??'확인 필요'}{count>1?` · ${count}건`:''}</strong>
-    {examples.length>0&&<ul>{examples.map((problem,index)=><li key={index}><ProblemLocation problem={problem}/></li>)}</ul>}
-   </li>;
-  })}</ul>}
-  {omitted>0&&<p>상세 표시 외 {omitted}건</p>}
   <div className="refresh-row-actions">
    <button type="button" className="subtle-button" disabled={disabled} onClick={()=>onRetry(source)} aria-label={name+' 소스 다시 확인'}>다시 확인</button>
    <button type="button" className="subtle-button" onClick={()=>onSettings(source)} aria-label={name+' 소스 설정'}>소스 설정</button>
   </div>
+  {groups.size>0&&<ul className="refresh-source-problems">{[...groups].map(([code,problems])=>{
+   const count=source.problemCounts?.[code]??problems.length;
+   const examples=problems.filter(problem=>problem.path||problem.actualBytes!==undefined||problem.limitBytes!==undefined);
+   const preview=examples.slice(0,3);
+   const remaining=examples.slice(preview.length);
+   return <li key={code}>
+    <strong>{problemLabels[code]??'확인 필요'}{count>0?` · ${count}건`:''}</strong>
+    {preview.length>0&&<ul>{preview.map((problem,index)=><li key={index}><ProblemLocation problem={problem}/></li>)}</ul>}
+    {remaining.length>0&&<details>
+     <summary>경로 {remaining.length}개 더 보기</summary>
+     <ul>{remaining.map((problem,index)=><li key={index}><ProblemLocation problem={problem}/></li>)}</ul>
+    </details>}
+   </li>;
+  })}</ul>}
+  {omitted>0&&<p>상세 표시 외 {omitted}건</p>}
  </details></li>;
 }
 

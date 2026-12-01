@@ -368,6 +368,70 @@ fn timeout_keeps_last_valid_cache_and_file_limit_is_partial() {
 
 const MIB: usize = 1024 * 1024;
 
+#[test]
+fn shared_local_handover_skips_browser_profiles_and_reads_large_browser_proof() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"global","location":"local",
+        "root":root,"roles":["handover"],"enabled":true
+    }), 1).unwrap();
+    let root = Path::new(&root);
+    for name in ["chrome-profile", "OWNED-CHROME-PROFILE"] {
+        let profile = root.join("run/evidence").join(name);
+        fs::create_dir_all(profile.join("Default/a/b/c/d/e/f/g/h")).unwrap();
+        fs::write(profile.join("metadata.json"), "{}").unwrap();
+    }
+    let evidence = root.join("run/evidence");
+    let notes = evidence.join("owned-chrome-profile-notes");
+    fs::create_dir(&notes).unwrap();
+    fs::write(notes.join("HANDOVER.md"), "# 인수인계").unwrap();
+    let proof = evidence.join("browser-proof.json");
+    let mut body = Vec::from(b"{\n".as_slice());
+    body.resize(3 * MIB - 2, b' ');
+    body.extend(b"\n}");
+    fs::write(&proof, &body).unwrap();
+
+    let result = scan(&engine);
+    let source = &result["sources"][0];
+    assert_eq!(source["state"], "online", "{}", source["problems"]);
+    let mut paths: Vec<_> = source["files"].as_array().unwrap().iter()
+        .map(|file| file["path"].as_str().unwrap()).collect();
+    paths.sort_unstable();
+    assert_eq!(paths, ["run/evidence/browser-proof.json", "run/evidence/owned-chrome-profile-notes/HANDOVER.md"]);
+    let documents = knowledge.list_unlinked_documents(0).unwrap();
+    let document = documents["documents"].as_array().unwrap().iter()
+        .find(|item| item["path"] == "run/evidence/browser-proof.json").unwrap();
+    assert_eq!(document["bytes"], 3 * MIB);
+    let excerpt = knowledge.read_document_version(document["versionId"].as_str().unwrap(), 1, 1).unwrap();
+    assert_eq!(excerpt["text"], "{");
+
+    fs::File::options().write(true).open(&proof).unwrap().set_len((4 * MIB + 1) as u64).unwrap();
+    fs::File::create(evidence.join("archived-browser-proof.json")).unwrap().set_len((2 * MIB + 1) as u64).unwrap();
+    let result = scan(&engine);
+    let source = &result["sources"][0];
+    assert_eq!(source["problemCounts"], json!({"fileLimit": 2}));
+    let problems = source["problems"].as_array().unwrap();
+    for (path, limit) in [("browser-proof.json", 4 * MIB), ("archived-browser-proof.json", 2 * MIB)] {
+        assert!(problems.iter().any(|p| p["path"] == format!("run/evidence/{path}") && p["limitBytes"] == limit), "{problems:?}");
+    }
+}
+
+#[test]
+fn project_source_keeps_ordinary_folder_and_file_rules_for_browser_evidence() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let root = Path::new(&root);
+    let folder = root.join("owned-chrome-profile");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("note.md"), "note").unwrap();
+    fs::File::create(root.join("browser-proof.json")).unwrap().set_len((2 * MIB + 1) as u64).unwrap();
+
+    let result = scan(&engine);
+    let source = &result["sources"][0];
+    assert_eq!(source["files"][0]["path"], "owned-chrome-profile/note.md");
+    assert_eq!(source["problems"][0]["limitBytes"], 2 * MIB);
+}
+
 fn write_ledger(path: &Path, bytes: usize) {
     let start = b"{\"tasks\":[],\"padding\":\"";
     let end = b"\"}";

@@ -13,7 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
-const MAX_LEDGER_FILE: u64 = 4 * 1024 * 1024;
+const MAX_EXTENDED_FILE: u64 = 4 * 1024 * 1024;
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
@@ -120,8 +120,15 @@ fn write_json(p: &Path, v: &Value) -> Result<()> {
     f.write_all(v.to_string().as_bytes()).map_err(err)?;
     f.sync_all().map_err(err)
 }
+fn is_shared_handover(source: &Value) -> bool {
+    source["scope"] == "global"
+        && source["roles"].as_array().is_some_and(|roles| roles.iter().any(|role| role == "handover"))
+}
+
 fn excluded(path: &Path, source: &Value) -> bool {
+    let local_handover = source["location"] == "local" && is_shared_handover(source);
     path.components().any(|c| {
+        let name = c.as_os_str().to_string_lossy();
         [
             ".git",
             "node_modules",
@@ -133,7 +140,10 @@ fn excluded(path: &Path, source: &Value) -> bool {
             "게시 이전본",
         ]
         .iter()
-        .any(|s| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(s))
+        .any(|s| name.eq_ignore_ascii_case(s))
+            || (local_handover
+                && (name.eq_ignore_ascii_case("chrome-profile")
+                    || name.eq_ignore_ascii_case("owned-chrome-profile")))
     }) || source["exclude"].as_array().is_some_and(|xs| {
         xs.iter().any(|x| {
             x.as_str().is_some_and(|s| {
@@ -170,12 +180,16 @@ fn eligible_document(path: &Path, relative: &str, source: &Value) -> bool {
 }
 
 fn source_file_limit(relative: &str, source: &Value) -> u64 {
-    if source["enabled"] == true
-        && source["archived"] != true
-        && source["scope"] == "project"
+    if source["enabled"] != true || source["archived"] == true || source["location"] != "local" {
+        return MAX_FILE;
+    }
+    let name = relative.rsplit('/').next().unwrap_or_default();
+    if is_shared_handover(source) && name.eq_ignore_ascii_case("browser-proof.json") {
+        return MAX_EXTENDED_FILE;
+    }
+    if source["scope"] == "project"
         && source["projectId"].as_str().is_some_and(|id| !id.is_empty())
-        && source["location"] == "local"
-        && relative.rsplit('/').next() == Some("delivery-tasks.json")
+        && name == "delivery-tasks.json"
         && source["include"].as_array().is_some_and(|includes| {
             includes.iter().any(|entry| {
                 entry
@@ -184,7 +198,7 @@ fn source_file_limit(relative: &str, source: &Value) -> u64 {
             })
         })
     {
-        MAX_LEDGER_FILE
+        MAX_EXTENDED_FILE
     } else {
         MAX_FILE
     }
@@ -201,7 +215,7 @@ fn read_bounded(file: fs::File, limit: u64) -> std::io::Result<Vec<u8>> {
 }
 
 fn read_verified_cache(path: &Path, size: u64, hash: &str) -> Result<String> {
-    if size > MAX_LEDGER_FILE {
+    if size > MAX_EXTENDED_FILE {
         return Err("document cache byte limit".into());
     }
     let file = fs::File::open(path).map_err(err)?;
@@ -659,9 +673,7 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
         "projectIds":projects
     });
     if let Some(name) = source["root"].as_str().and_then(|root| Path::new(root).file_name()).and_then(|name| name.to_str()) {
-        report["name"] = if source["scope"] == "global"
-            && source["roles"].as_array().is_some_and(|roles| roles.iter().any(|role| role == "handover"))
-        {
+        report["name"] = if is_shared_handover(source) {
             json!(format!("공용 인수인계 ({name})"))
         } else {
             json!(name)
