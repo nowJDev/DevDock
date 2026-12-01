@@ -116,6 +116,60 @@ fn refresh_prunes_unrelated_directories_and_preserves_include_prefixes() {
 }
 
 #[test]
+fn discovery_ignores_excluded_and_unsupported_files_in_entry_budget() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge
+        .upsert_document_source(
+            json!({
+                "sourceId": "s", "scope": "project", "projectId": "p", "location": "local",
+                "root": root, "roles": ["handover"], "enabled": true, "exclude": ["draft-"]
+            }),
+            1,
+        )
+        .unwrap();
+    let root = Path::new(&root);
+    for index in 0..5_001 {
+        fs::File::create(root.join(format!("asset-{index}.png"))).unwrap();
+        fs::File::create(root.join(format!("draft-{index}.md"))).unwrap();
+    }
+    fs::create_dir(root.join("reports")).unwrap();
+    fs::write(root.join("reports/HANDOVER.md"), "handover").unwrap();
+
+    let result = scan(&engine);
+    let source = &result["sources"][0];
+    assert_eq!(source["state"], "online", "{}", source["problems"]);
+    assert_eq!(source["files"].as_array().unwrap().len(), 1);
+    assert_eq!(source["files"][0]["path"], "reports/HANDOVER.md");
+}
+
+#[test]
+fn discovery_reports_when_documents_and_directories_exceed_entry_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("documents");
+    let stage = dir.path().join("stage");
+    fs::create_dir_all(root.join("reports")).unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::create_dir(&stage).unwrap();
+    for index in 0..4_999 {
+        fs::File::create(root.join(format!("report-{index}.md"))).unwrap();
+    }
+    let request = stage.join("request.json");
+    fs::write(
+        &request,
+        json!({"sources": [{"sourceId": "s", "root": root, "location": "local"}]}).to_string(),
+    )
+    .unwrap();
+
+    scanner::run_scan_worker(&request).unwrap();
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(stage.join("result.json")).unwrap()).unwrap();
+    let source = &result["sources"][0];
+    assert_eq!(source["state"], "partial");
+    assert_eq!(source["problemCounts"], json!({"entryLimit": 1}));
+}
+
+#[test]
 fn refresh_reports_relative_paths_sizes_and_traversal_failures() {
     let (_dir, engine, root) = fixture_with_location("local");
     let root = Path::new(&root);

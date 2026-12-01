@@ -361,14 +361,9 @@ impl Walker<'_> {
             }
         };
         for item in listing {
-            if self.entries >= MAX_ENTRIES {
-                if self.entries == MAX_ENTRIES {
-                    self.problems.add("entryLimit", &directory, "entry limit".into(), false);
-                    self.entries += 1;
-                }
+            if self.entries > MAX_ENTRIES {
                 return;
             }
-            self.entries += 1;
             let item = match item {
                 Ok(v) => v,
                 Err(e) => {
@@ -395,15 +390,23 @@ impl Walker<'_> {
             if is_redirected(&meta) {
                 continue;
             }
-            if meta.is_dir() {
-                self.walk(&path, depth + 1);
-            } else if meta.is_file()
-                && !self.official_paths.contains(&rel.to_lowercase())
-                && eligible_document(relative, &rel, self.source)
+            let directory_entry = meta.is_dir();
+            if !directory_entry
+                && (!meta.is_file()
+                    || !eligible_document(relative, &rel, self.source)
+                    || self.official_paths.contains(&rel.to_lowercase()))
             {
-                if let Some(file) = self.read_file(&path, &rel, &meta, false) {
-                    self.files.push(file);
-                }
+                continue;
+            }
+            self.entries += 1;
+            if self.entries > MAX_ENTRIES {
+                self.problems.add("entryLimit", &directory, "entry limit".into(), false);
+                return;
+            }
+            if directory_entry {
+                self.walk(&path, depth + 1);
+            } else if let Some(file) = self.read_file(&path, &rel, &meta, false) {
+                self.files.push(file);
             }
         }
     }
