@@ -15,9 +15,11 @@ use uuid::Uuid;
 const MAX_FILE: u64 = 2 * 1024 * 1024;
 const MAX_EXTENDED_FILE: u64 = 4 * 1024 * 1024;
 const MAX_SCAN: u64 = 64 * 1024 * 1024;
+const LOCAL_SHARED_HANDOVER_MAX_SCAN: u64 = 96 * 1024 * 1024;
 const MAX_CACHE: u64 = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 5000;
+const LOCAL_SHARED_HANDOVER_MAX_ENTRIES: usize = 6000;
 const MAX_PROBLEMS: usize = 100;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
@@ -125,8 +127,20 @@ fn is_shared_handover(source: &Value) -> bool {
         && source["roles"].as_array().is_some_and(|roles| roles.iter().any(|role| role == "handover"))
 }
 
+fn is_local_shared_handover(source: &Value) -> bool {
+    source["location"] == "local" && is_shared_handover(source)
+}
+
+fn discovery_limits(source: &Value) -> (u64, usize) {
+    if is_local_shared_handover(source) {
+        (LOCAL_SHARED_HANDOVER_MAX_SCAN, LOCAL_SHARED_HANDOVER_MAX_ENTRIES)
+    } else {
+        (MAX_SCAN, MAX_ENTRIES)
+    }
+}
+
 fn excluded(path: &Path, source: &Value) -> bool {
-    let local_handover = source["location"] == "local" && is_shared_handover(source);
+    let local_handover = is_local_shared_handover(source);
     path.components().any(|c| {
         let name = c.as_os_str().to_string_lossy();
         [
@@ -311,6 +325,8 @@ struct Walker<'a> {
     problems: ScanProblems,
     entries: usize,
     bytes: u64,
+    discovery_byte_limit: u64,
+    discovery_entry_limit: usize,
     force: bool,
     known: &'a Value,
 }
@@ -375,7 +391,7 @@ impl Walker<'_> {
             }
         };
         for item in listing {
-            if self.entries > MAX_ENTRIES {
+            if self.entries > self.discovery_entry_limit {
                 return;
             }
             let item = match item {
@@ -413,7 +429,7 @@ impl Walker<'_> {
                 continue;
             }
             self.entries += 1;
-            if self.entries > MAX_ENTRIES {
+            if self.entries > self.discovery_entry_limit {
                 self.problems.add("entryLimit", &directory, "entry limit".into(), false);
                 return;
             }
@@ -472,7 +488,8 @@ impl Walker<'_> {
         {
             return Some(json!({"path":relative,"unchanged":true,"sha256":self.known[relative]["sha256"],"bytes":meta.len(),"mtime":mtime}));
         }
-        let remaining = MAX_SCAN - self.bytes;
+        let byte_limit = if official { MAX_SCAN } else { self.discovery_byte_limit };
+        let remaining = byte_limit - self.bytes;
         if meta.len() > remaining {
             self.problems.add("scanByteLimit", relative, "scan byte limit".into(), official);
             return None;
@@ -547,6 +564,7 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
             continue;
         }
         let known = &request["known"][source_id];
+        let (discovery_byte_limit, discovery_entry_limit) = discovery_limits(source);
         let mut w = Walker {
             root,
             stage,
@@ -558,6 +576,8 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
             problems: ScanProblems::default(),
             entries: 0,
             bytes: 0,
+            discovery_byte_limit,
+            discovery_entry_limit,
             force: request["force"] == true,
         };
         if let Some(official_paths) = request["officialPaths"][source_id].as_array() {
@@ -1298,6 +1318,12 @@ impl KnowledgeService {
             ) {
                 return Err("invalid source state".into());
             }
+            let (discovery_byte_limit, _) = discovery_limits(source);
+            let scan_byte_limit = if observation.as_ref().is_some_and(|scan| scan.run.official_only) {
+                MAX_SCAN
+            } else {
+                discovery_byte_limit
+            };
             let mut reported = HashMap::new();
             if let Some(scan) = &observation {
                 if let Some(seed) = scan.discovery_seed {
@@ -1366,10 +1392,10 @@ impl KnowledgeService {
                         return Err(format!("{path}: scan length mismatch"));
                     }
                     let source_bytes = staged_sizes.entry(sid).or_insert(0);
-                    if *source_bytes + actual > MAX_SCAN {
+                    if *source_bytes + actual > scan_byte_limit {
                         return Err(format!("{path}: scan byte limit"));
                     }
-                    let bytes = read_bounded(file, limit.min(MAX_SCAN - *source_bytes)).map_err(err)?;
+                    let bytes = read_bounded(file, limit.min(scan_byte_limit - *source_bytes)).map_err(err)?;
                     let read_size = bytes.len() as u64;
                     if read_size > limit {
                         let actual = fs::metadata(stage.join(hash))

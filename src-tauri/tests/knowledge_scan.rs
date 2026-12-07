@@ -369,6 +369,65 @@ fn timeout_keeps_last_valid_cache_and_file_limit_is_partial() {
 const MIB: usize = 1024 * 1024;
 
 #[test]
+fn local_shared_handover_stages_up_to_96_mib_but_keeps_other_source_limits() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"shared","scope":"global","location":"local",
+        "root":root,"roles":["handover"],"enabled":true
+    }), 1).unwrap();
+    knowledge.upsert_document_source(json!({
+        "sourceId":"shared-nas","scope":"global","location":"nas",
+        "root":root,"roles":["handover"],"enabled":true
+    }), 2).unwrap();
+    let root = Path::new(&root);
+    for index in 0..97 {
+        fs::File::create(root.join(format!("report-{index:02}.txt")))
+            .unwrap()
+            .set_len(MIB as u64)
+            .unwrap();
+    }
+    let result = knowledge.scan_with_executable(
+        &[],
+        true,
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")),
+        Duration::from_secs(30),
+    ).unwrap();
+    let sources = result["sources"].as_array().unwrap();
+    for (id, accepted, rejected) in [("shared", 96, 1), ("s", 64, 33), ("shared-nas", 64, 33)] {
+        let source = sources.iter().find(|source| source["sourceId"] == id).unwrap();
+        assert_eq!(source["state"], "partial");
+        assert_eq!(source["bytesRead"], accepted * MIB, "{id}");
+        assert_eq!(source["files"].as_array().unwrap().len(), accepted, "{id}");
+        assert_eq!(source["problemCounts"], json!({"scanByteLimit": rejected}), "{id}");
+    }
+}
+
+#[test]
+fn local_shared_handover_discovery_is_bounded_at_6000_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("documents");
+    let stage = dir.path().join("stage");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&stage).unwrap();
+    for index in 0..6_001 {
+        fs::File::create(root.join(format!("report-{index:04}.md"))).unwrap();
+    }
+    let request = stage.join("request.json");
+    fs::write(&request, json!({
+        "sources": [{"sourceId":"s","root":root,"location":"local","scope":"global","roles":["handover"]}]
+    }).to_string()).unwrap();
+
+    scanner::run_scan_worker(&request).unwrap();
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(stage.join("result.json")).unwrap()).unwrap();
+    let source = &result["sources"][0];
+    assert_eq!(source["state"], "partial");
+    assert_eq!(source["files"].as_array().unwrap().len(), 6_000);
+    assert_eq!(source["problemCounts"], json!({"entryLimit": 1}));
+}
+
+#[test]
 fn shared_local_handover_skips_browser_profiles_and_reads_large_browser_proof() {
     let (_dir, engine, root) = fixture_with_location("local");
     let knowledge = engine.knowledge();
