@@ -191,6 +191,7 @@ fn main() {
             desktop::answer_checkin,
             desktop::answer_checkout,
             desktop::set_autostart,
+            desktop::write_refresh_log,
             desktop::refresh_now
         ])
         .run(tauri::generate_context!())

@@ -391,3 +391,46 @@ it('keeps document refresh read only when previewing the workspace',async()=>{
  expect(await screen.findByText(/읽기 전용 미리보기/)).toBeVisible();
  expect(requests).toEqual([['project_refresh_changes',{projectIds:[]}]]);
 });
+
+
+it('records only current technical failures from the manual refresh',async()=>{
+ const api=dashboardFixture();
+ const snapshot=await api.snapshot();
+ const {id:projectId,name}=snapshot.projects[0];
+ const writeRefreshLog=vi.fn(async()=>{});
+ const loggingApi={...api,writeRefreshLog,checkProjectGit:vi.fn()
+  .mockResolvedValueOnce({state:'ready',checkedAt:snapshot.now,remote:{state:'failed',checkedAt:snapshot.now,ref:'origin/main',detail:'원격 연결 실패'}})
+  .mockResolvedValue({state:'ready',checkedAt:snapshot.now,remote:{state:'unconfigured',checkedAt:snapshot.now}})};
+ vi.mocked(api.refresh).mockResolvedValueOnce({pollState:'completed',daemonIssues:[{category:'daemon',state:'unknown',daemonId:'A',message:'프록시 연결 실패'}]});
+ let failed=true;
+ const source={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'nas',projectIds:[projectId],state:'partial',problems:[{code:'invalidUtf8',path:'handover.md'}]};
+ const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
+  if(command==='refresh_project_sources')return {observationId:'run',sources:failed?[source,{sourceId:'pending',state:'delayed',projectIds:[projectId]}]:[]} as T;
+  if(command==='sync_project_progress')return {projects:[{projectId,updatedTasks:0,appliedDocuments:0,basisResults:[
+   {basisId:'official',sourceIds:['shared'],status:failed?'failed':'confirmed',reason:'원문 확인 실패'},
+   {basisId:'review',sourceIds:['shared'],status:'review'},
+  ]}]} as T;
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={loggingApi} knowledge={knowledgeFixture({execute}).api}/>);
+ await screen.findByRole('button',{name:name+' 일별 진행현황 보기'});
+ const refresh=screen.getByRole('button',{name:'지금 확인'});
+ fireEvent.click(refresh);
+ await waitFor(()=>expect(writeRefreshLog).toHaveBeenCalledTimes(1));
+ expect(writeRefreshLog).toHaveBeenCalledWith(expect.objectContaining({observationId:'run',entries:expect.arrayContaining([
+  {category:'daemon',state:'unknown',daemonId:'A',message:'프록시 연결 실패'},
+  {category:'documents',state:'partial',source},
+  expect.objectContaining({category:'documents',state:'delayed',source:expect.objectContaining({sourceId:'pending'})}),
+  expect.objectContaining({category:'git',state:'failed',projectId,ref:'origin/main',message:'원격 연결 실패'}),
+  expect.objectContaining({category:'progress',state:'failed',projectId,basisId:'official',message:'원문 확인 실패'}),
+ ])}));
+ const [report]=writeRefreshLog.mock.calls[0] as unknown as [{entries:unknown[]}];
+ expect(report.entries).toHaveLength(5);
+
+ failed=false;
+ fireEvent.click(refresh);
+ await waitFor(()=>expect(api.refresh).toHaveBeenCalledTimes(2));
+ await waitFor(()=>expect(refresh).toBeEnabled());
+ expect(writeRefreshLog).toHaveBeenCalledTimes(1);
+});

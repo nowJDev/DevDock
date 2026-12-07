@@ -222,7 +222,12 @@ fn run_confirmed_attendance(
 }
 #[cfg(feature = "desktop")]
 pub mod desktop {
-    use crate::{daemon, service::Engine, smartone};
+    use crate::{
+        daemon,
+        refresh_log::{self, RefreshLog},
+        service::Engine,
+        smartone,
+    };
     use chrono::{DateTime, Local};
     use serde_json::{json, Value};
     use std::{
@@ -583,25 +588,35 @@ pub mod desktop {
         s.ui_ready.store(true, Ordering::Release);
     }
     #[tauri::command]
+    pub async fn write_refresh_log(s: State<'_, Runtime>, report: RefreshLog) -> Result<(), String> {
+        let engine = s.engine.clone();
+        blocking(move || {
+            refresh_log::append(engine.data_dir(), report).map_err(|error| error.to_string())?;
+            Ok(Value::Null)
+        })
+        .await?;
+        Ok(())
+    }
+    #[tauri::command]
     pub async fn refresh_now(app: AppHandle, s: State<'_, Runtime>) -> Result<Value, String> {
         let r = s.inner().clone();
         let v = blocking(move || {
-            let completed = poll(&r, Duration::from_secs(5));
-            Ok(json!({"pollState": if completed { "completed" } else { "delayed" }}))
+            Ok(match poll(&r, Duration::from_secs(5)) {
+                Some(issues) => json!({"pollState": "completed", "daemonIssues": issues}),
+                None => json!({"pollState": "delayed"}),
+            })
         })
         .await?;
         changed(&app);
         Ok(v)
     }
-    fn poll(r: &Runtime, wait: Duration) -> bool {
+    fn poll(r: &Runtime, wait: Duration) -> Option<Vec<Value>> {
         let guard = if wait.is_zero() {
             r.poll_gate.try_acquire()
         } else {
             r.poll_gate.acquire_for(wait)
         };
-        let Some(_guard) = guard else {
-            return false;
-        };
+        let _guard = guard?;
         let cli = daemon::locate_cli();
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let observations = super::observe_daemons(r.engine.registry(), |id| match (&cli, &home) {
@@ -613,9 +628,29 @@ pub mod desktop {
             _ => daemon::observation_from_error(id, "Codex CLI 또는 사용자 홈을 찾지 못했습니다."),
         });
         let current = r.engine.registry().and_then(|v| super::daemon_sources(&v));
+        let mut issues = Vec::new();
+        if current.is_err() {
+            issues.push(json!({"category":"daemon","state":"registryFailed",
+                "message":"데몬 등록 정보를 확인할 수 없습니다."}));
+        }
         for mut observation in observations {
             let id = observation["id"].as_str().unwrap_or("").to_owned();
-            if !current.as_ref().is_ok_and(|ids| ids.contains(&id.as_str())) {
+            if current.as_ref().is_ok_and(|ids| ids.contains(&id.as_str())) {
+                let transport = observation["transportState"].as_str().unwrap_or("unknown");
+                if transport != "healthy" {
+                    let message = if transport == "slow" {
+                        Some("데몬 상태 응답이 지연됐습니다.")
+                    } else {
+                        observation["reason"].as_str()
+                    };
+                    issues.push(json!({"category":"daemon","state":transport,"daemonId":id,
+                        "message":message,"latencyMs":observation["latencyMs"]}));
+                }
+                if observation["activityState"] == "failed" {
+                    issues.push(json!({"category":"daemon","state":"failed","daemonId":id,
+                        "message":"데몬이 작업 실패를 보고했습니다."}));
+                }
+            } else {
                 observation = daemon::observation_from_error(
                     &id,
                     if current.is_err() {
@@ -625,18 +660,31 @@ pub mod desktop {
                     },
                 );
             }
-            let _ = r.engine.record_observation(observation);
+            if let Err(error) = r.engine.record_observation(observation) {
+                issues.push(json!({"category":"daemon","state":"observationWriteFailed",
+                    "daemonId":id,"message":error}));
+            }
         }
-        true
+        Some(issues)
     }
     pub async fn refresh_background(app: AppHandle, r: Runtime) -> Result<(), String> {
-        blocking(move || {
-            poll(&r, Duration::ZERO);
-            Ok(json!({}))
+        let result = blocking(move || {
+            let entries = poll(&r, Duration::ZERO).unwrap_or_else(|| vec![json!({
+                "category":"daemon","state":"delayed","message":"다른 데몬 확인 작업이 진행 중입니다."
+            })]);
+            let report = RefreshLog {
+                project_id: None,
+                source_ids: None,
+                basis_id: None,
+                observation_id: None,
+                entries,
+            };
+            refresh_log::append(r.engine.data_dir(), report).map_err(|error| error.to_string())?;
+            Ok(Value::Null)
         })
-        .await?;
+        .await;
         changed(&app);
-        Ok(())
+        result.map(|_| ())
     }
     pub fn background(app: AppHandle, r: Runtime) {
         let maintenance_engine = r.engine.clone();
