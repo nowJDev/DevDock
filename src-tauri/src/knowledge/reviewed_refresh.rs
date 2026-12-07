@@ -110,9 +110,6 @@ impl KnowledgeService {
             return Err("reviewed_source_structure_changed".into());
         };
         let tasks = basis["tasks"].as_array().ok_or("missing basis tasks")?;
-        if old.len() != tasks.len() || new.len() != tasks.len() {
-            return Err("reviewed_source_structure_changed".into());
-        }
         let original: String = db.query_row(
             "SELECT json_extract(payload,'$.tasks') FROM progress_bases WHERE project_id=?1 AND basis_id=?2 AND version=?3",
             params![project, basis_id, basis["version"].as_i64()], |row| row.get(0),
@@ -142,8 +139,10 @@ impl KnowledgeService {
         let weekly = official_weekly_checklist(&document.path);
         for task in tasks {
             let id = task["taskId"].as_str().ok_or("invalid basis task")?;
-            let (Some(before), Some(after)) = (old.get(id), new.get(id)) else {
-                return Err("reviewed_source_structure_changed".into());
+            let (before, after) = match (old.get(id), new.get(id)) {
+                (Some(before), Some(after)) => (before, after),
+                (None, None) if task["state"] == "cancelled" => continue,
+                _ => return Err("reviewed_source_structure_changed".into()),
             };
             if before["parentId"] != after["parentId"]
                 || task["parentId"] != before["parentId"]
@@ -197,6 +196,9 @@ impl KnowledgeService {
             }
             next["sourceSpan"] = after["sourceSpan"].clone();
             updated.push(next);
+        }
+        if old.len() != updated.len() || new.len() != updated.len() {
+            return Err("reviewed_source_structure_changed".into());
         }
         if let Some((id, _)) = proposals.first_key_value() {
             return Err(format!("reviewed_source_candidate_conflict: {id}"));

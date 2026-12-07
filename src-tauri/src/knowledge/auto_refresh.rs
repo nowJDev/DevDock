@@ -409,10 +409,6 @@ impl KnowledgeService {
         }
 
         let tasks = basis["tasks"].as_array().ok_or("invalid basis tasks")?;
-        if tasks.len() != expected_tasks.len() {
-            return Ok((BasisPlan::Review, checked_at));
-        }
-
         // 작업의 원래 이름은 승인한 집계 기준에 보존된다. 원문 제목은 구·신버전 사이에서 비교한다.
         let original: String = db.query_row(
             "SELECT json_extract(payload,'$.tasks') FROM progress_bases WHERE basis_id=?1 AND version=?2",
@@ -430,8 +426,11 @@ impl KnowledgeService {
         let mut changed = Vec::new();
         for task in tasks {
             let id = task["taskId"].as_str().ok_or("invalid task id")?;
-            let Some((before, after)) = expected_tasks.remove(id) else {
-                return Ok((BasisPlan::Review, checked_at));
+            let (before, after) = match expected_tasks.remove(id) {
+                Some(pair) => pair,
+                // 구·신 원문에 없는 취소 항목은 기존 기준의 이력으로 둔다.
+                None if task["state"] == "cancelled" => continue,
+                None => return Ok((BasisPlan::Review, checked_at)),
             };
             if original_titles.get(id) != Some(&&task["title"])
                 || task["parentId"] != before["parentId"]
@@ -454,6 +453,9 @@ impl KnowledgeService {
                 .checked_add(1)
                 .ok_or("task revision overflow")?);
             changed.push(task);
+        }
+        if !expected_tasks.is_empty() {
+            return Ok((BasisPlan::Review, checked_at));
         }
 
         Ok((

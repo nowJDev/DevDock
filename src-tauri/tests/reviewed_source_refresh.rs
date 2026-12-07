@@ -419,3 +419,41 @@ fn a_rescan_does_not_overwrite_the_pre_review_chart_point() {
         baseline
     );
 }
+
+#[test]
+fn reviewed_refresh_preserves_cancelled_rows_absent_from_both_versions() {
+    let f = Fixture::new();
+    let view = f.view();
+    let mut tasks = view["basis"]["tasks"].as_array().unwrap().clone();
+    for task in &mut tasks {
+        task.as_object_mut().unwrap().remove("verified");
+    }
+    tasks.push(json!({"taskId":"W7-03","title":"제외된 검증","revision":2,"state":"cancelled"}));
+    f.knowledge
+        .save_progress_basis(
+            json!({"basisId":"dev","version":2,"projectId":"p","name":"개발",
+                "kind":"development","authoritativeSourceIds":["s"],"sourceVersionIds":[f.old],
+                "tasks":tasks}),
+            view["revision"].as_i64().unwrap(),
+        )
+        .unwrap();
+    let cancelled = |view: &Value| {
+        view["basis"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["taskId"] == "W7-03")
+            .unwrap()
+            .clone()
+    };
+    let before = cancelled(&f.view());
+    let (latest, preview) = f.publish("# 통합\n- [ ] W7-01. 빌드\n- [-] W7-04. 실기 대기\n");
+    f.knowledge
+        .apply_import(Fixture::select(&preview, &["W7-04"]))
+        .unwrap();
+    let view = f.view();
+    assert_eq!(cancelled(&view), before);
+    assert_eq!(view["counts"]["inProgress"], 1);
+    assert_eq!(view["basis"]["sourceVersionIds"], json!([latest]));
+    assert_eq!(view["sourceFreshness"], "fresh");
+}

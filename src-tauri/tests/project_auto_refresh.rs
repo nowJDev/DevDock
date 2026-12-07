@@ -699,3 +699,84 @@ fn refresh_rebinds_equivalent_feature_tables_with_manual_progress() {
     assert_eq!(after["counts"], before["counts"]);
     assert_eq!(after["sourceFreshness"], "fresh");
 }
+
+#[test]
+fn refresh_rebinds_acceptance_without_changing_cancelled_rows_absent_from_its_source() {
+    let (dir, engine, _) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    let acceptance = "## 현장 수락\n- [ ] UAT-01 장비 확인\n";
+    change(&dir, &engine, acceptance);
+    let original = version(&engine);
+    knowledge
+        .save_progress_basis(
+            json!({
+                "basisId":"uat","version":1,"projectId":"p","name":"실기","kind":"acceptance",
+                "authoritativeSourceIds":["s"],"sourceVersionIds":[original],
+                "tasks":[{"taskId":"UAT-01","title":"장비 확인","revision":1,"state":"pending"},
+                         {"taskId":"UAT-02","title":"제외된 확인","revision":2,"state":"cancelled"}]
+            }),
+            0,
+        )
+        .unwrap();
+    knowledge.activate_managed_progress("p", "uat", 1).unwrap();
+    let before = knowledge.get_project_progress("p", None).unwrap();
+    fs::write(
+        dir.path().join("documents").join(DOCUMENT),
+        format!("{acceptance}\n## 개발\n- [x] D25 실기 검증\n"),
+    )
+    .unwrap();
+    let refresh = knowledge.refresh_project_sources(Some("p")).unwrap();
+    let result = knowledge
+        .execute_command(
+            json!({"command":"sync_project_progress","projectId":"p",
+                   "observationId":refresh["observationId"]}),
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["projects"][0]["basisResults"][0]["status"], "updated");
+    assert_eq!(result["projects"][0]["updatedTasks"], 0);
+    assert_eq!(result["projects"][0]["appliedDocuments"], 1);
+    let latest = version(&engine);
+    assert_ne!(latest, original);
+    let view = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(view["basis"]["sourceVersionIds"], json!([latest]));
+    assert_eq!(view["basis"]["tasks"], before["basis"]["tasks"]);
+    assert_eq!(view["counts"], before["counts"]);
+    assert_eq!(view["sourceFreshness"], "fresh");
+}
+
+#[test]
+fn refresh_keeps_review_for_missing_active_or_reintroduced_cancelled_acceptance_rows() {
+    for revised in [
+        "## 현장 수락\n- [ ] UAT-02 출시 점검\n",
+        "## 현장 수락\n- [ ] UAT-01 장비 확인\n- [ ] UAT-02 출시 점검\n- [ ] UAT-03 제외된 확인\n",
+    ] {
+        let (dir, engine, _) = fixture();
+        let knowledge = engine.knowledge();
+        change(&dir, &engine, "## 현장 수락\n- [ ] UAT-01 장비 확인\n- [ ] UAT-02 출시 점검\n");
+        let original = version(&engine);
+        knowledge
+            .save_progress_basis(
+                json!({
+                    "basisId":"uat","version":1,"projectId":"p","name":"실기","kind":"acceptance",
+                    "authoritativeSourceIds":["s"],"sourceVersionIds":[original],
+                    "tasks":[{"taskId":"UAT-01","title":"장비 확인","revision":1,"state":"pending"},
+                             {"taskId":"UAT-02","title":"출시 점검","revision":1,"state":"pending"},
+                             {"taskId":"UAT-03","title":"제외된 확인","revision":2,"state":"cancelled"}]
+                }),
+                0,
+            )
+            .unwrap();
+        knowledge.activate_managed_progress("p", "uat", 1).unwrap();
+        change(&dir, &engine, revised);
+        let result = sync(&engine, &["s"]);
+        assert_eq!(result["projects"][0]["appliedDocuments"], 0);
+        assert_eq!(
+            knowledge.get_project_progress("p", None).unwrap()["basis"]["sourceVersionIds"],
+            json!([original])
+        );
+    }
+}
