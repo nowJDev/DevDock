@@ -25,6 +25,7 @@ export interface RefreshLogEntry {
  projectName?:string;
  daemonId?:string;
  basisId?:string;
+ basisName?:string;
  sourceIds?:string[];
  ref?:string;
  source?:RefreshSourceResult;

@@ -468,9 +468,11 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    if(progressSyncError)report.entries.push({category:'progress',state:'failed',message:progressSyncError});
    for(const project of progressSync?.projects??[]){
     if(project.error)report.entries.push({category:'progress',state:'failed',projectId:project.projectId,message:project.error});
+    const projectName=snapshot?.projects.find(item=>item.id===project.projectId)?.name;
     for(const basis of project.basisResults??[]){
-     if(basis.status==='failed')report.entries.push({category:'progress',state:'failed',projectId:project.projectId,
-      basisId:basis.basisId,sourceIds:basis.sourceIds,message:basis.reason??undefined});
+     if(basis.status!=='failed'&&basis.status!=='review')continue;
+     report.entries.push({category:'progress',state:basis.status,projectId:project.projectId,projectName,
+      basisId:basis.basisId,basisName:basis.name,sourceIds:basis.sourceIds,message:basis.reason??undefined});
     }
    }
    if(generation!==loadGeneration.current)return;

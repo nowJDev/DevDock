@@ -393,7 +393,7 @@ it('keeps document refresh read only when previewing the workspace',async()=>{
 });
 
 
-it('records only current technical failures from the manual refresh',async()=>{
+it('records current technical failures and pending changes, including a review-only refresh',async()=>{
  const api=dashboardFixture();
  const snapshot=await api.snapshot();
  const {id:projectId,name}=snapshot.projects[0];
@@ -403,12 +403,13 @@ it('records only current technical failures from the manual refresh',async()=>{
   .mockResolvedValue({state:'ready',checkedAt:snapshot.now,remote:{state:'unconfigured',checkedAt:snapshot.now}})};
  vi.mocked(api.refresh).mockResolvedValueOnce({pollState:'completed',daemonIssues:[{category:'daemon',state:'unknown',daemonId:'A',message:'프록시 연결 실패'}]});
  let failed=true;
+ let needsReview=true;
  const source={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'nas',projectIds:[projectId],state:'partial',problems:[{code:'invalidUtf8',path:'handover.md'}]};
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
   if(command==='refresh_project_sources')return {observationId:'run',sources:failed?[source,{sourceId:'pending',state:'delayed',projectIds:[projectId]}]:[]} as T;
   if(command==='sync_project_progress')return {projects:[{projectId,updatedTasks:0,appliedDocuments:0,basisResults:[
    {basisId:'official',sourceIds:['shared'],status:failed?'failed':'confirmed',reason:'원문 확인 실패'},
-   {basisId:'review',sourceIds:['shared'],status:'review'},
+   {basisId:'review',name:'현장 수락 체크리스트',sourceIds:['shared'],status:needsReview?'review':'confirmed',reason:'공식 원문의 변경을 검토해 주세요.'},
   ]}]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
@@ -425,12 +426,22 @@ it('records only current technical failures from the manual refresh',async()=>{
   expect.objectContaining({category:'git',state:'failed',projectId,ref:'origin/main',message:'원격 연결 실패'}),
   expect.objectContaining({category:'progress',state:'failed',projectId,basisId:'official',message:'원문 확인 실패'}),
  ])}));
+ const pendingReview={category:'progress',state:'review',projectId,projectName:name,basisId:'review',
+  basisName:'현장 수락 체크리스트',sourceIds:['shared'],message:'공식 원문의 변경을 검토해 주세요.'};
  const [report]=writeRefreshLog.mock.calls[0] as unknown as [{entries:unknown[]}];
- expect(report.entries).toHaveLength(5);
+ expect(report.entries).toContainEqual(pendingReview);
+ expect(report.entries).toHaveLength(6);
 
  failed=false;
  fireEvent.click(refresh);
  await waitFor(()=>expect(api.refresh).toHaveBeenCalledTimes(2));
  await waitFor(()=>expect(refresh).toBeEnabled());
- expect(writeRefreshLog).toHaveBeenCalledTimes(1);
+ expect(writeRefreshLog).toHaveBeenCalledTimes(2);
+ expect(writeRefreshLog).toHaveBeenLastCalledWith(expect.objectContaining({entries:[pendingReview]}));
+
+ needsReview=false;
+ fireEvent.click(refresh);
+ await waitFor(()=>expect(api.refresh).toHaveBeenCalledTimes(3));
+ await waitFor(()=>expect(refresh).toBeEnabled());
+ expect(writeRefreshLog).toHaveBeenCalledTimes(2);
 });
