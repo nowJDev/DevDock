@@ -420,10 +420,8 @@ impl KnowledgeService {
             .iter()
             .filter_map(|task| task["taskId"].as_str().map(|id| (id, &task["title"])))
             .collect();
-        let source_states_unchanged = expected_tasks
-            .values()
-            .all(|(before, after)| before["state"] == after["state"]);
         let mut changed = Vec::new();
+        let mut has_unrelated_state_difference = false;
         for task in tasks {
             let id = task["taskId"].as_str().ok_or("invalid task id")?;
             let (before, after) = match expected_tasks.remove(id) {
@@ -438,7 +436,11 @@ impl KnowledgeService {
             {
                 return Ok((BasisPlan::Review, checked_at));
             }
-            if source_states_unchanged || task["state"] == after["state"] {
+            if task["state"] == after["state"] {
+                continue;
+            }
+            if before["state"] == after["state"] {
+                has_unrelated_state_difference = true;
                 continue;
             }
             if task["state"] != before["state"] || progress::verified(task) {
@@ -454,7 +456,8 @@ impl KnowledgeService {
                 .ok_or("task revision overflow")?);
             changed.push(task);
         }
-        if !expected_tasks.is_empty() {
+        // 이미 반영된 변경은 원문 연결만 갱신하고 다른 작업의 수동 진행을 보존한다.
+        if !expected_tasks.is_empty() || (has_unrelated_state_difference && !changed.is_empty()) {
             return Ok((BasisPlan::Review, checked_at));
         }
 

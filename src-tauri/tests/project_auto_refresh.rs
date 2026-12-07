@@ -701,6 +701,66 @@ fn refresh_rebinds_equivalent_feature_tables_with_manual_progress() {
 }
 
 #[test]
+fn refresh_rebinds_a_source_change_already_applied_with_other_manual_progress() {
+    let (dir, engine, original) = fixture();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    knowledge
+        .save_progress_basis(basis("feature", &original), 0)
+        .unwrap();
+    knowledge
+        .activate_managed_progress("p", "feature", 1)
+        .unwrap();
+    for (id, revision) in [("A02", 2), ("A03", 3)] {
+        knowledge
+            .update_progress_task(
+                "p",
+                "feature",
+                1,
+                id,
+                json!({"state":"reportedComplete","expectedTaskRevision":1}),
+                revision,
+            )
+            .unwrap();
+    }
+    let before = knowledge.get_project_progress("p", None).unwrap();
+    fs::write(dir.path().join("documents").join(DOCUMENT), NEW).unwrap();
+    let refresh = knowledge.refresh_project_sources(Some("p")).unwrap();
+    let request = json!({"command":"sync_project_progress","projectId":"p",
+                        "observationId":refresh["observationId"]});
+    let result = knowledge
+        .execute_command(request.clone(), false, false)
+        .unwrap();
+
+    assert_eq!(
+        result["projects"][0]["basisResults"][0]["status"],
+        "updated"
+    );
+    assert_eq!(result["projects"][0]["appliedDocuments"], 1);
+    assert_eq!(result["projects"][0]["updatedTasks"], 0);
+    let after = knowledge.get_project_progress("p", None).unwrap();
+    assert_eq!(
+        after["basis"]["sourceVersionIds"],
+        json!([version(&engine)])
+    );
+    assert_eq!(after["basis"]["tasks"], before["basis"]["tasks"]);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(after["sourceFreshness"], "fresh");
+
+    let repeated = knowledge.execute_command(request, false, false).unwrap();
+    assert_eq!(
+        repeated["projects"][0]["basisResults"][0]["status"],
+        "confirmed"
+    );
+    assert_eq!(repeated["projects"][0]["appliedDocuments"], 0);
+    assert_eq!(
+        knowledge.get_project_progress("p", None).unwrap()["revision"],
+        after["revision"]
+    );
+}
+
+#[test]
 fn refresh_rebinds_acceptance_without_changing_cancelled_rows_absent_from_its_source() {
     let (dir, engine, _) = fixture();
     let knowledge = engine
