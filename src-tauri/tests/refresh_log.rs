@@ -37,6 +37,29 @@ fn appends_one_utf8_json_line_per_failed_refresh() {
 }
 
 #[test]
+fn records_successful_refresh_stage_and_document_timings() {
+    let data = tempfile::tempdir().unwrap();
+    let expected = json!({
+        "observationId": "refresh-1",
+        "entries": [],
+        "stages": [
+            {"id": "documents", "status": "completed", "elapsedMs": 42},
+            {"id": "progress", "status": "skipped"}
+        ],
+        "documentTimings": [
+            {"location": "local", "lockWaitMs": 3, "officialMs": 7, "discoveryMs": 29},
+            {"location": "nas", "lockWaitMs": 9, "officialMs": 13}
+        ]
+    });
+    append(data.path(), serde_json::from_value(expected.clone()).unwrap()).unwrap();
+
+    let log = fs::read_to_string(data.path().join("logs/refresh.log")).unwrap();
+    let mut record: Value = serde_json::from_str(log.trim_end()).unwrap();
+    assert!(record.as_object_mut().unwrap().remove("at").is_some());
+    assert_eq!(record, expected);
+}
+
+#[test]
 fn rotates_to_one_previous_file_when_the_current_log_reaches_its_size_limit() {
     let data = tempfile::tempdir().unwrap();
     let dir = data.path().join("logs");

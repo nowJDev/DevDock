@@ -1,5 +1,6 @@
 // 문서를 별도 자식 프로세스로 읽고 불변 해시 캐시와 연결 상태를 보존한다.
 use super::{err, now, official_observations, KnowledgeService, Result};
+use crate::refresh_log::RefreshDocumentTiming;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1048,7 +1049,12 @@ impl KnowledgeService {
                 .map(|handle| handle.join().map_err(|_| "scan thread failed".to_owned()))
                 .collect::<Result<Vec<_>>>()
         })?;
-        let mut reports: Vec<_> = all.into_iter().flatten().collect();
+        let mut reports = Vec::new();
+        let mut document_timings = Vec::new();
+        for (location_reports, timing) in all.into_iter().flatten() {
+            reports.extend(location_reports);
+            document_timings.push(timing);
+        }
         if sources.iter().any(|(source, _)| source["scope"] == "global") {
             let linked_after = self.global_source_project_ids()?;
             for report in &mut reports {
@@ -1072,7 +1078,11 @@ impl KnowledgeService {
             basis_id,
         )?;
         let history_error = reports.iter().find_map(|report| report["historyError"].as_str());
-        Ok(json!({"sources":reports,"observationId":job,"historyError":history_error}))
+        let mut response = json!({"sources":reports,"observationId":job,"historyError":history_error});
+        if !document_timings.is_empty() {
+            response["documentTimings"] = json!(document_timings);
+        }
+        Ok(response)
     }
 
     fn global_source_project_ids(&self) -> Result<HashMap<String, HashSet<String>>> {
@@ -1104,35 +1114,41 @@ impl KnowledgeService {
         requested_at: chrono::DateTime<chrono::Utc>,
         lock_deadline: Instant,
         required_paths: &HashMap<&str, Vec<String>>,
-    ) -> Vec<Value> {
+    ) -> Option<(Vec<Value>, RefreshDocumentTiming)> {
         if sources.is_empty() {
-            return vec![];
+            return None;
         }
+        let lock_started = Instant::now();
         let manual_gate = format!("{location}-manual");
-        let _manual = match wait_for_lock(self.engine.data_dir(), &manual_gate, lock_deadline) {
-            Ok(lock) => lock,
-            Err(error) => {
-                return sources.into_iter().map(|(source, projects)| {
-                    refresh_report(source, projects, Err(error.clone()))
-                }).collect();
-            }
+        let locks = wait_for_lock(self.engine.data_dir(), &manual_gate, lock_deadline)
+            .and_then(|manual| {
+                let first = acquire(self.engine.data_dir(), location);
+                let shared_scan = first.as_ref().err().is_some_and(|error| error == SCAN_BUSY);
+                let lock = if shared_scan {
+                    wait_for_lock(self.engine.data_dir(), location, lock_deadline)
+                } else {
+                    first
+                }?;
+                Ok((manual, lock, shared_scan))
+            });
+        let mut timing = RefreshDocumentTiming {
+            location: location.to_owned(),
+            lock_wait_ms: lock_started.elapsed().as_millis() as u64,
+            official_ms: None,
+            discovery_ms: None,
         };
-        let first = acquire(self.engine.data_dir(), location);
-        let shared_scan = first.as_ref().err().is_some_and(|error| error == SCAN_BUSY);
-        let lock = if shared_scan {
-            wait_for_lock(self.engine.data_dir(), location, lock_deadline)
-        } else {
-            first
-        };
-        let _location_lock = match lock {
-            Ok(lock) => lock,
+        let (_manual, _location_lock, shared_scan) = match locks {
+            Ok(locks) => locks,
             Err(error) => {
-                return sources.into_iter().map(|(source, projects)| {
-                    refresh_report(source, projects, Err(error.clone()))
-                }).collect();
+                let reports = sources
+                    .into_iter()
+                    .map(|(source, projects)| refresh_report(source, projects, Err(error.clone())))
+                    .collect();
+                return Some((reports, timing));
             }
         };
         let recent = shared_scan.then(|| self.source_states().ok()).flatten();
+        let official_started = Instant::now();
         let official_run = ScanRun { official_only: true, ..*run };
         let mut official = HashMap::new();
         for (source, _) in &sources {
@@ -1141,7 +1157,11 @@ impl KnowledgeService {
                 official.insert(id, self.scan_source(source, &official_run, required, None));
             }
         }
-        sources
+        if !official.is_empty() {
+            timing.official_ms = Some(official_started.elapsed().as_millis() as u64);
+        }
+        let discovery_started = Instant::now();
+        let reports = sources
             .into_iter()
             .map(|(source, projects)| {
                 let id = source["sourceId"].as_str().unwrap_or_default();
@@ -1178,7 +1198,11 @@ impl KnowledgeService {
                 };
                 refresh_report(source, projects, outcome)
             })
-            .collect()
+            .collect();
+        if !run.official_only {
+            timing.discovery_ms = Some(discovery_started.elapsed().as_millis() as u64);
+        }
+        Some((reports, timing))
     }
 
     fn scan_source(

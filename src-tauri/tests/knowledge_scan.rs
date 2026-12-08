@@ -226,6 +226,13 @@ fn refresh_reads_every_local_official_source_before_discovering_references() {
     let reports = result["sources"].as_array().unwrap();
     assert_eq!(reports[0]["state"], "partial", "{result}");
     assert_eq!(reports[1]["state"], "online", "{result}");
+    let timings = result["documentTimings"].as_array().expect("document stage timings");
+    assert_eq!(timings.len(), 1);
+    let local = &timings[0];
+    assert_eq!(local["location"], "local");
+    assert!(local["lockWaitMs"].is_u64());
+    assert!(local["officialMs"].is_u64());
+    assert!(local["discoveryMs"].is_u64());
     let first_discovery = reports.iter().map(|item| item["checkedAt"].as_str().unwrap()).min().unwrap();
     let db = rusqlite::Connection::open(engine.data_dir().join("devdock.sqlite3")).unwrap();
     let (count, last_official): (i64, String) = db.query_row(
@@ -236,6 +243,14 @@ fn refresh_reads_every_local_official_source_before_discovering_references() {
     ).unwrap();
     assert_eq!(count, 2);
     assert!(last_official.as_str() <= first_discovery);
+
+    let official_only = knowledge
+        .refresh_project_sources_selected(Some("p"), None, true, Some("s"))
+        .unwrap();
+    let timings = official_only["documentTimings"].as_array().unwrap();
+    assert_eq!(timings.len(), 1);
+    assert!(timings[0]["officialMs"].is_u64());
+    assert!(timings[0].get("discoveryMs").is_none());
 }
 #[test]
 fn offline_keeps_last_valid_cache() {
@@ -275,6 +290,14 @@ fn project_refresh_reports_offline_nas_without_losing_local_results() {
     assert_eq!(nas["state"], "offline");
     assert_eq!(nas["projectIds"], json!(["p"]));
     assert!(nas["reason"].is_string());
+    let timings = value["documentTimings"].as_array().expect("document stage timings");
+    assert_eq!(timings.len(), 2);
+    for location in ["local", "nas"] {
+        let timing = timings.iter().find(|timing| timing["location"] == location).unwrap();
+        assert!(timing["lockWaitMs"].is_u64());
+        assert!(timing.get("officialMs").is_none());
+        assert!(timing["discoveryMs"].is_u64());
+    }
     assert_eq!(k.list_project_documents("p", 0).unwrap()["documents"][0]["path"], "checklist.md");
 }
 

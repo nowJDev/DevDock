@@ -927,13 +927,15 @@ impl Engine {
         self.snapshot_inner(Some(project))
     }
 
-    fn snapshot_inner(&self, legacy_project: Option<&str>) -> R<Value> {
+    pub fn daemon_view(&self) -> R<Value> {
         let reg = self.registry()?;
-        let record = legacy_project.is_none();
-        let settings = if record { self.settings()? } else { Value::Null };
-        let mut c = self.db()?;
+        let daemons = Self::daemon_states(&self.db()?, &reg)?;
+        Ok(json!({"registryRevision":reg["revision"],"daemons":daemons}))
+    }
+
+    fn daemon_states(c: &Connection, reg: &Value) -> R<Vec<Value>> {
         let mut daemons = Vec::new();
-        for id in ["A", "B"].into_iter().filter(|_| record) {
+        for id in ["A", "B"] {
             let obs:Option<String>=c.query_row("SELECT data FROM observations WHERE daemon_id=?1 ORDER BY julianday(at) DESC,id DESC LIMIT 1",[id],|r|r.get(0)).optional().map_err(err)?;
             let ob = obs
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -1047,6 +1049,19 @@ impl Engine {
             }
             daemons.push(json!({"id":id,"name":id,"transportState":if freshness=="fresh" {transport}else{"unknown"},"activityState":if freshness=="fresh" {activity.as_str()}else{"unknown"},"latencyMs":ob["latencyMs"],"checkedAt":ob["observedAt"],"lastActivityAt":last["at"],"reason":ob["reason"].as_str().unwrap_or("관측 정보 없음"),"plan":plan,"freshness":freshness,"lastKnown":last_known}));
         }
+        Ok(daemons)
+    }
+
+    fn snapshot_inner(&self, legacy_project: Option<&str>) -> R<Value> {
+        let reg = self.registry()?;
+        let record = legacy_project.is_none();
+        let settings = if record { self.settings()? } else { Value::Null };
+        let mut c = self.db()?;
+        let daemons = if record {
+            Self::daemon_states(&c, &reg)?
+        } else {
+            Vec::new()
+        };
         let mut statuses = reg
             .get("statuses")
             .and_then(Value::as_object)

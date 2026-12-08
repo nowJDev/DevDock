@@ -2,6 +2,7 @@
 import {act,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import {expect,it,vi} from 'vitest';
 import App from '../../src/App';
+import type {Daemon,DaemonRefreshResult,ProjectGitState} from '../../src/contracts';
 import type {KnowledgeApi} from '../../src/knowledge/api';
 import type {ProgressBasis,ProjectRefreshReview} from '../../src/knowledge/contracts';
 import {dashboardFixture,knowledgeFixture} from './knowledge-fixture';
@@ -63,6 +64,96 @@ it('shows progress until project sources finish and starts a new check after com
  fireEvent.click(button);
  expect(api.refresh).toHaveBeenCalledTimes(2);
  await screen.findByText(/확인 완료/);
+});
+
+it('publishes project counts before the daemon and Git finish, then reports their results separately',async()=>{
+ const api=dashboardFixture();
+ const first=await api.snapshot();
+ const [project]=first.projects;
+ const earlier:Daemon={id:'A',name:'A',transportState:'unknown',activityState:'unknown',latencyMs:null,
+  checkedAt:null,lastActivityAt:null,reason:'',plan:[]};
+ const healthy:Daemon={...earlier,transportState:'healthy',activityState:'idle',latencyMs:20,checkedAt:first.now};
+ const initial={...first,daemons:[earlier],projects:[{...project,total:3,reportedComplete:1}]};
+ const updated={...initial,projects:[{...initial.projects[0],reportedComplete:2}]};
+ const daemon=deferred<DaemonRefreshResult>();
+ const git=deferred<ProjectGitState>();
+ const scan=deferred<{sources:unknown[];observationId:string}>();
+ const writeRefreshLog=vi.fn<NonNullable<typeof api.writeRefreshLog>>(async()=>{});
+ api.writeRefreshLog=writeRefreshLog;
+ api.checkProjectGit=vi.fn(()=>git.promise);
+ vi.mocked(api.refresh).mockImplementation(()=>daemon.promise);
+ vi.mocked(api.snapshot).mockResolvedValueOnce(initial).mockResolvedValue(updated);
+ const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
+  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='sync_project_progress'){
+   expect(args?.observationId).toBe('document-observation');
+   return {projects:[{projectId:project.id,updatedTasks:1,appliedDocuments:1}]} as T;
+  }
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ const row=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ const refresh=screen.getByRole('button',{name:'지금 확인'});
+ fireEvent.click(refresh);
+ const running=screen.getByRole('region',{name:'새로고침 진행 상태'});
+ expect(within(running).getByRole('status')).toHaveTextContent('0/5 처리');
+ expect(within(row).getByText('완료 보고 1')).toBeVisible();
+
+ await act(async()=>{scan.resolve({sources:[{sourceId:'official',projectIds:[project.id],state:'online'}],observationId:'document-observation'});});
+ expect(await within(row).findByText('완료 보고 2')).toBeVisible();
+ expect(within(running).getByText('자동 반영 1건')).toBeVisible();
+ expect(within(running).getByRole('status')).toHaveTextContent('3/5 처리');
+ expect(within(running).getByText('데몬 조회').closest('li')).toHaveTextContent('진행 중');
+ expect(within(running).getByText('Git 조회').closest('li')).toHaveTextContent('진행 중');
+ fireEvent.click(refresh);
+ expect(api.refresh).toHaveBeenCalledTimes(1);
+
+ await act(async()=>{daemon.resolve({pollState:'completed',daemonIssues:[],daemonView:{registryRevision:first.registryRevision,daemons:[healthy]}});});
+ const operations=screen.getByRole('region',{name:'데몬·근태 요약'});
+ expect(within(operations).getByText('응답 정상')).toBeVisible();
+ expect(within(running).getByRole('status')).toHaveTextContent('4/5 처리');
+ expect(refresh).toBeDisabled();
+
+ await act(async()=>{git.resolve({state:'ready',checkedAt:first.now,remote:{state:'failed',checkedAt:first.now,detail:'원격 서버 시간 초과'}});});
+ const result=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(result).getByRole('status')).toHaveTextContent('5/5 처리');
+ expect(within(result).getByText('Git 조회').closest('li')).toHaveTextContent('확인 필요');
+ expect(within(result).getByText('원격 서버 시간 초과')).toBeVisible();
+ expect(within(row).getByText('완료 보고 2')).toBeVisible();
+ expect(refresh).toBeEnabled();
+ expect(writeRefreshLog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+  observationId:'document-observation',stages:expect.arrayContaining([
+   {id:'screen',status:'completed',elapsedMs:expect.any(Number)},
+   {id:'git',status:'warning',elapsedMs:expect.any(Number)},
+  ]),
+ }));
+});
+
+it('keeps the dashboard’s newer freshness assessment after a slow document check',async()=>{
+ const api=dashboardFixture();
+ const initial=await api.snapshot();
+ const fresh:Daemon={id:'A',name:'A',transportState:'healthy',activityState:'idle',latencyMs:20,
+  checkedAt:initial.now,lastActivityAt:null,reason:'',plan:[],freshness:'fresh'};
+ const unobserved:Daemon={...fresh,transportState:'unknown',checkedAt:null,freshness:'unavailable'};
+ const stale:Daemon={...fresh,transportState:'unknown',freshness:'stale'};
+ const scan=deferred<{sources:unknown[]}>();
+ vi.mocked(api.snapshot).mockResolvedValueOnce({...initial,daemons:[unobserved]})
+  .mockResolvedValue({...initial,now:'2026-11-18T11:00:20+09:00',daemons:[stale]});
+ vi.mocked(api.refresh).mockResolvedValue({pollState:'completed',daemonIssues:[],
+  daemonView:{registryRevision:initial.registryRevision,daemons:[fresh]}});
+ const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
+  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ const operations=await screen.findByRole('region',{name:'데몬·근태 요약'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ expect(await within(operations).findByText('응답 정상')).toBeVisible();
+ await act(async()=>{scan.resolve({sources:[]});});
+ await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(operations).queryByText('응답 정상')).not.toBeInTheDocument();
 });
 
 it('refreshes a healthy project while keeping the last good counts for a failed project',async()=>{
@@ -175,6 +266,8 @@ it('groups shared collection problems and retries the selected source without re
  expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
  fireEvent.click(retry);
  summary=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(summary).getByRole('status')).toHaveTextContent('3/3 처리');
+ expect(within(summary).queryByText('데몬 조회')).not.toBeInTheDocument();
  expect(within(summary).queryByText(/공용 인수인계/)).not.toBeInTheDocument();
  expect(within(summary).getByText(/프로젝트 참고 자료/)).toBeVisible();
  expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
@@ -278,7 +371,7 @@ it('automatically applies online documents before fetching the dashboard, refere
  fireEvent.click(button);
  await waitFor(()=>expect(syncProgress).toHaveBeenCalledTimes(1));
  expect(requests).toEqual(['sync']);
- expect(screen.getByText(/진행률을 자동 반영하고 있습니다/)).toBeVisible();
+ expect(screen.getByText('진행률 반영').closest('li')).toHaveTextContent('진행 중');
  expect(button).toBeDisabled();
  expect(within(overview).getByText('완료 보고 1')).toBeVisible();
  await act(async()=>{
@@ -443,5 +536,8 @@ it('records current technical failures and pending changes, including a review-o
  fireEvent.click(refresh);
  await waitFor(()=>expect(api.refresh).toHaveBeenCalledTimes(3));
  await waitFor(()=>expect(refresh).toBeEnabled());
- expect(writeRefreshLog).toHaveBeenCalledTimes(2);
+ expect(writeRefreshLog).toHaveBeenCalledTimes(3);
+ expect(writeRefreshLog).toHaveBeenLastCalledWith(expect.objectContaining({entries:[],stages:expect.arrayContaining([
+  {id:'screen',status:'completed',elapsedMs:expect.any(Number)},
+ ])}));
 });

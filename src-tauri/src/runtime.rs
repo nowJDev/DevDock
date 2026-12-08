@@ -331,6 +331,12 @@ pub mod desktop {
     fn changed(app: &AppHandle) {
         let _ = app.emit("dashboard-updated", ());
     }
+    fn update_daemon_tooltip(app: &AppHandle, daemons: &Value) {
+        if let Some(tray) = app.tray_by_id("devdock") {
+            let state = |i: usize| daemons[i]["activityState"].as_str().unwrap_or("unknown");
+            let _ = tray.set_tooltip(Some(format!("DevDock · A: {} · B: {}", state(0), state(1))));
+        }
+    }
     async fn blocking<F>(f: F) -> Result<Value, String>
     where
         F: FnOnce() -> Result<Value, String> + Send + 'static,
@@ -367,14 +373,7 @@ pub mod desktop {
             Ok(v)
         })
         .await?;
-        if let Some(tray) = app.tray_by_id("devdock") {
-            let state = |i: usize| {
-                snapshot["daemons"][i]["activityState"]
-                    .as_str()
-                    .unwrap_or("unknown")
-            };
-            let _ = tray.set_tooltip(Some(format!("DevDock · A: {} · B: {}", state(0), state(1))));
-        }
+        update_daemon_tooltip(&app, &snapshot["daemons"]);
         Ok(snapshot)
     }
     #[tauri::command]
@@ -601,22 +600,27 @@ pub mod desktop {
     pub async fn refresh_now(app: AppHandle, s: State<'_, Runtime>) -> Result<Value, String> {
         let r = s.inner().clone();
         let v = blocking(move || {
-            Ok(match poll(&r, Duration::from_secs(5)) {
-                Some(issues) => json!({"pollState": "completed", "daemonIssues": issues}),
-                None => json!({"pollState": "delayed"}),
-            })
+            let Some(_guard) = r.poll_gate.acquire_for(Duration::from_secs(5)) else {
+                return Ok(json!({"pollState": "delayed"}));
+            };
+            let mut issues = poll(&r);
+            let mut result = json!({"pollState": "completed"});
+            match r.engine.daemon_view() {
+                Ok(view) => result["daemonView"] = view,
+                Err(error) => issues.push(json!({"category":"daemon","state":"viewReadFailed",
+                    "message":format!("데몬 상태를 읽지 못했습니다. {error}")})),
+            }
+            result["daemonIssues"] = json!(issues);
+            Ok(result)
         })
         .await?;
+        if let Some(view) = v.get("daemonView") {
+            update_daemon_tooltip(&app, &view["daemons"]);
+        }
         changed(&app);
         Ok(v)
     }
-    fn poll(r: &Runtime, wait: Duration) -> Option<Vec<Value>> {
-        let guard = if wait.is_zero() {
-            r.poll_gate.try_acquire()
-        } else {
-            r.poll_gate.acquire_for(wait)
-        };
-        let _guard = guard?;
+    fn poll(r: &Runtime) -> Vec<Value> {
         let cli = daemon::locate_cli();
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
         let observations = super::observe_daemons(r.engine.registry(), |id| match (&cli, &home) {
@@ -665,19 +669,24 @@ pub mod desktop {
                     "daemonId":id,"message":error}));
             }
         }
-        Some(issues)
+        issues
     }
     pub async fn refresh_background(app: AppHandle, r: Runtime) -> Result<(), String> {
         let result = blocking(move || {
-            let entries = poll(&r, Duration::ZERO).unwrap_or_else(|| vec![json!({
-                "category":"daemon","state":"delayed","message":"다른 데몬 확인 작업이 진행 중입니다."
-            })]);
+            let entries = match r.poll_gate.try_acquire() {
+                Some(_guard) => poll(&r),
+                None => vec![json!({
+                    "category":"daemon","state":"delayed","message":"다른 데몬 확인 작업이 진행 중입니다."
+                })],
+            };
             let report = RefreshLog {
                 project_id: None,
                 source_ids: None,
                 basis_id: None,
                 observation_id: None,
                 entries,
+                stages: vec![],
+                document_timings: vec![],
             };
             refresh_log::append(r.engine.data_dir(), report).map_err(|error| error.to_string())?;
             Ok(Value::Null)

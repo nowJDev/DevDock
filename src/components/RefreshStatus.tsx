@@ -1,6 +1,6 @@
 // 수동 새로고침의 진행 단계와 프로젝트별 결과를 표시한다.
 import {Check,CircleAlert,Loader2,X} from 'lucide-react';
-import type {RemoteGitState} from '../contracts';
+import type {RefreshStageId,RefreshStageOutcome,RemoteGitState} from '../contracts';
 import type {ProjectRefreshReview,RefreshBasisResult,RefreshSourceProblem,RefreshSourceResult} from '../knowledge/contracts';
 import '../styles/refresh-status.css';
 
@@ -17,6 +17,7 @@ export interface RefreshProjectResult {
  syncIssue?:string;
  gitState?:'ok'|'failed'|'unconfigured'|'unavailable';
  gitRemote?:RemoteGitState;
+ gitIssue?:string;
  review?:ProjectRefreshReview;
  basisResults?:RefreshBasisDisplayResult[];
  issues:string[];
@@ -30,6 +31,20 @@ export interface RefreshResult {
  sourceWarnings?:RefreshSourceResult[];
  retryIssues?:string[];
 }
+
+export interface RefreshStage {
+ id:RefreshStageId;
+ status:'waiting'|'running'|RefreshStageOutcome;
+ elapsedMs?:number;
+ detail?:string;
+}
+
+const stageNames:Record<RefreshStageId,string>={
+ documents:'문서 확인',progress:'진행률 반영',screen:'프로젝트 화면 갱신',daemon:'데몬 조회',git:'Git 조회',
+};
+const stageLabels:Record<RefreshStage['status'],string>={
+ waiting:'대기',running:'진행 중',completed:'완료',warning:'확인 필요',skipped:'건너뜀',
+};
 
 const sourceStates:Record<string,string>={
  partial:'수집 일부 실패',offline:'연결 실패',timeout:'확인 시간 초과',delayed:'확인 지연',denied:'읽기 권한 없음',invalidRoot:'폴더 경로 오류',
@@ -125,8 +140,8 @@ export function RefreshActions({result,disabled,onReview,onRetry}:{
  </>;
 }
 
-export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,onRetrySource,onRetryBasis,onSourceSettings,showActions,disabled}:{
- phase:string;result?:RefreshResult;onDismiss:()=>void;onReview:(id:string)=>void;onRetry:(id:string)=>void;
+export default function RefreshStatus({running,stages,result,onDismiss,onReview,onRetry,onRetrySource,onRetryBasis,onSourceSettings,showActions,disabled}:{
+ running:boolean;stages:RefreshStage[];result?:RefreshResult;onDismiss:()=>void;onReview:(id:string)=>void;onRetry:(id:string)=>void;
  onRetrySource:(source:RefreshSourceResult)=>void;onRetryBasis:(id:string,basis:RefreshBasisResult)=>void;
  onSourceSettings:(source:RefreshSourceResult)=>void;showActions:boolean;disabled:boolean;
 }){
@@ -143,22 +158,30 @@ export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,o
  const basisFailed=basisWarnings.filter(basis=>basis.status==='failed').length;
  const basisReview=basisWarnings.filter(basis=>basis.status==='review').length;
  const gitFailed=rows.filter(p=>p.gitState==='failed'||p.gitState==='unavailable').length;
- const allDelayed=delayed>0&&delayed===rows.length&&!syncFailed&&!gitFailed&&!sourceWarnings.length&&!basisFailed&&!basisReview&&!issues.length;
- const hasIssues=Boolean(failed||syncFailed||delayed||gitFailed||sourceWarnings.length||basisFailed||basisReview||issues.length);
+ const stepWarnings=stages.filter(stage=>stage.status==='warning');
+ const allDelayed=delayed>0&&delayed===rows.length&&!syncFailed&&!gitFailed&&!sourceWarnings.length&&!basisFailed&&!basisReview&&!issues.length&&stepWarnings.every(stage=>stage.id==='documents');
+ const hasIssues=Boolean(failed||syncFailed||delayed||gitFailed||sourceWarnings.length||basisFailed||basisReview||issues.length||stepWarnings.length);
  const delaySummary=allDelayed?delayed+'개 프로젝트':'확인 지연 '+delayed+'개';
  const counts=[synced&&'자동 반영 '+synced+'개 프로젝트',updated&&'수치 갱신 '+updated+'개',review&&'참고 자료 '+review+'개 프로젝트',syncFailed&&'자동 반영 실패 '+syncFailed+'개',basisFailed&&'공식 원문 확인 실패 '+basisFailed+'개 기준',basisReview&&'변경 검토 필요 '+basisReview+'개 기준',sourceWarnings.length&&'수집 확인 '+sourceWarnings.length+'개 소스',failed&&'읽기 실패 '+failed+'개',delayed&&delaySummary,gitFailed&&'Git 확인 필요 '+gitFailed+'개'].filter(Boolean);
  const heading=allDelayed?'원본 확인 지연':hasIssues?'일부 확인 필요':'확인 완료';
- const StatusIcon=phase?Loader2:hasIssues?CircleAlert:Check;
- return <section className="refresh-status" aria-label={phase?'새로고침 진행 상태':'새로고침 결과'}>
+ const StatusIcon=running?Loader2:hasIssues?CircleAlert:Check;
+ const processed=stages.filter(stage=>stage.status!=='waiting'&&stage.status!=='running').length;
+ const progress=stages.length?`${processed}/${stages.length} 처리`:'';
+ const summary=counts.join(' · ')||(rows.length?'진행률 변경 없음':issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음');
+ return <section className="refresh-status" aria-label={running?'새로고침 진행 상태':'새로고침 결과'}>
   <div className="refresh-status-heading">
-   <StatusIcon className={phase?'spin':undefined} size={17} aria-hidden="true"/>
-   <p role="status">{phase||heading+' · '+(counts.join(' · ')||(rows.length?'진행률 변경 없음':issues.length?'실패 사유를 확인해 주세요':'연결된 프로젝트 없음'))}</p>
-   {!phase&&<button type="button" className="icon-button" aria-label="새로고침 결과 닫기" onClick={onDismiss}><X size={16}/></button>}
+   <StatusIcon className={running?'spin':undefined} size={17} aria-hidden="true"/>
+   <p role="status">{(running?['갱신 중',progress]:[heading,summary,progress]).filter(Boolean).join(' · ')}</p>
+   {!running&&<button type="button" className="icon-button" aria-label="새로고침 결과 닫기" onClick={onDismiss}><X size={16}/></button>}
   </div>
-  {!phase&&result?.preview&&<p className="small">읽기 전용 미리보기 · 저장된 문서 자료를 표시합니다.</p>}
-  {!phase&&issues.map(issue=><p key={issue} className="warning-text">{issue}</p>)}
-  {!phase&&sourceWarnings.length>0&&<ul className="refresh-source-warnings" aria-label="문서 수집 상태">{sourceWarnings.map(source=><SourceWarning key={source.sourceId} source={source} disabled={disabled} onRetry={onRetrySource} onSettings={onSourceSettings}/>)}</ul>}
-  {!phase&&rows.length>0&&<ul className="refresh-results">{rows.map(row=><li key={row.projectId}>
+  {stages.length>0&&<ul className="refresh-stages" aria-label="갱신 단계">{stages.map(stage=><li key={stage.id} data-status={stage.status}>
+   <span>{stageNames[stage.id]}</span><strong>{stageLabels[stage.status]}</strong>
+   {stage.detail&&<small>{stage.detail}</small>}
+  </li>)}</ul>}
+  {result?.preview&&<p className="small">읽기 전용 미리보기 · 저장된 문서 자료를 표시합니다.</p>}
+  {issues.map(issue=><p key={issue} className="warning-text">{issue}</p>)}
+  {sourceWarnings.length>0&&<ul className="refresh-source-warnings" aria-label="문서 수집 상태">{sourceWarnings.map(source=><SourceWarning key={source.sourceId} source={source} disabled={disabled} onRetry={onRetrySource} onSettings={onSourceSettings}/>)}</ul>}
+  {rows.length>0&&<ul className="refresh-results">{rows.map(row=><li key={row.projectId}>
    <strong>{row.name}</strong>
    <div className="refresh-result-labels">
     {!!row.updatedTasks&&<span className="good-text">자동 반영 {row.updatedTasks}건</span>}
@@ -172,6 +195,7 @@ export default function RefreshStatus({phase,result,onDismiss,onReview,onRetry,o
     {row.gitState==='unconfigured'&&<span>Git 추적 브랜치 미설정</span>}
     {row.gitState==='failed'&&<span className="warning-text">원격 Git 확인 실패</span>}
     {row.gitState==='unavailable'&&<span className="warning-text">Git 확인 불가</span>}
+    {row.gitIssue&&<span className="warning-text">{row.gitIssue}</span>}
     {row.issues.length>0&&<span className="warning-text">{row.issues.join(' · ')}</span>}
    </div>
    {showActions&&<div className="refresh-row-actions"><RefreshActions result={row} disabled={disabled} onReview={onReview} onRetry={onRetry}/></div>}

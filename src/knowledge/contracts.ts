@@ -47,10 +47,17 @@ export interface RefreshSourceResult {
   problemCounts?: Record<string,number>;
   historyError?: string | null;
 }
+export interface RefreshDocumentTiming {
+  location: DocumentSource['location'];
+  lockWaitMs: number;
+  officialMs?: number;
+  discoveryMs?: number;
+}
 export interface RefreshSourcesResult {
   sources: RefreshSourceResult[];
   observationId?: string;
   historyError?: string | null;
+  documentTimings?: RefreshDocumentTiming[];
 }
 export interface RefreshBasisResult {
   basisId: string;

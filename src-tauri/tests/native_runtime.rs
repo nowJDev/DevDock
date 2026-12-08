@@ -145,6 +145,39 @@ fn daemon_sources_respect_active_registry_and_deduplicate() {
     );
     assert!(devdock_core::runtime::daemon_sources(&json!({})).is_err());
 }
+
+#[test]
+fn daemon_view_remains_available_when_dashboard_settings_cannot_be_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = devdock_core::service::Engine::open(dir.path().to_path_buf()).unwrap();
+    let registry = engine
+        .mutate(
+            json!({"entity":"monitor","action":"remove","id":"daemon-B"}),
+            Some(0),
+        )
+        .unwrap();
+    let observed_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    for id in ["A", "B"] {
+        engine
+            .record_observation(json!({"id":id,"observedAt":observed_at,
+                "transportState":"healthy","activityState":"idle","latencyMs":14}))
+            .unwrap();
+    }
+    engine
+        .record_event(json!({"daemonId":"A","method":"thread/status/changed",
+            "params":{"threadId":"one","status":{"type":"active","activeFlags":["waitingOnUserInput"]}}}))
+        .unwrap();
+    let dashboard = engine.snapshot().unwrap();
+    std::fs::write(dir.path().join("settings.json"), "invalid settings").unwrap();
+    assert!(engine.snapshot().is_err());
+
+    let view = engine.daemon_view().unwrap();
+    assert_eq!(view["registryRevision"], registry["revision"]);
+    assert_eq!(view["daemons"], dashboard["daemons"]);
+    assert_eq!(view["daemons"][0]["activityState"], "input");
+    assert_eq!(view["daemons"][1]["freshness"], "unavailable");
+}
+
 #[test]
 fn checkout_response_never_executes_expired_or_rejected_prompt() {
     use devdock_core::runtime::checkout_response;

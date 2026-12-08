@@ -1,5 +1,5 @@
 // 화면과 네이티브 코어 사이의 데이터 계약을 정의합니다.
-import type {RefreshSourceResult,SourceSpan} from './knowledge/contracts';
+import type {RefreshDocumentTiming,RefreshSourceResult,SourceSpan} from './knowledge/contracts';
 export interface Settings {schemaVersion:number;revision:number;attendanceEnabled:boolean;startTime:string;endTime:string;checkoutTime:string;smartoneScript:string;autostartEnabled:boolean;retentionDays:number}
 export interface Task {id:string;projectId:string;title:string;state:string;revision:string;parentId?:string;scope?:string;verified?:boolean;verificationEvidence?:{id:string;kind:string;success:boolean;subjectRevision:string;reference:string;verifiedAt?:string}[]}
 export interface Project {id:string;name:string;root:string;description?:string;checklistPath?:string;archived?:boolean;trackingBasis?:string|null;sourceCapturedAt?:string|null}
@@ -30,11 +30,21 @@ export interface RefreshLogEntry {
  ref?:string;
  source?:RefreshSourceResult;
 }
+export type RefreshStageId='documents'|'progress'|'screen'|'daemon'|'git';
+export type RefreshStageOutcome='completed'|'warning'|'skipped';
+export interface RefreshStageTiming {id:RefreshStageId;status:RefreshStageOutcome;elapsedMs?:number}
+export interface DaemonRefreshResult {
+ pollState?:'completed'|'delayed';
+ daemonIssues?:RefreshLogEntry[];
+ daemonView?:Pick<Snapshot,'registryRevision'|'daemons'>;
+}
 export interface RefreshLog {
  projectId?:string;
  sourceIds?:string[];
  basisId?:string;
  observationId?:string;
+ stages?:RefreshStageTiming[];
+ documentTimings?:RefreshDocumentTiming[];
  entries:RefreshLogEntry[];
 }
 export interface Api {ready?():Promise<unknown>;snapshot():Promise<Snapshot>;registry():Promise<Registry>;mutate(operation:unknown,expectedRevision?:number):Promise<unknown>;saveSettings(settings:Settings):Promise<unknown>;history(monitorId:string,hours:number):Promise<History>;attendance(action:string):Promise<unknown>;answerCheckin(answer:boolean,promptDate:string):Promise<AttendancePromptResult>;answerCheckout(answer:boolean,promptDate:string):Promise<AttendancePromptResult>;setAutostart(enabled:boolean):Promise<unknown>;refresh():Promise<unknown>;writeRefreshLog?(report:RefreshLog):Promise<void>;checkProjectGit?(projectId:string,remote:boolean):Promise<ProjectGitState>;subscribe(name:string,callback:(value:unknown)=>void):Promise<()=>void>}
