@@ -83,6 +83,14 @@
   );
 }
 
+.daily-boundaries {
+  margin: 6px 0 0;
+  padding-inline-start: 20px;
+  color: #d4dfee;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .daily-comparison {
   display: flex;
   align-items: baseline;
@@ -117,6 +125,18 @@
 .daily-comparison dd {
   margin: 0;
   font-weight: 600;
+}
+
+.daily-comparison-context {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+}
+
+.daily-table-boundary {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
 }
 
 .daily-table .daily-date-button {

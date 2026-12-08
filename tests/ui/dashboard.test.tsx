@@ -1,12 +1,13 @@
 // 상태의 정직한 표시와 편집·근태 확인 흐름을 검사합니다.
 import {StrictMode} from 'react';
-import {describe,it,expect,vi} from 'vitest';
+import {afterEach,beforeEach,describe,it,expect,vi} from 'vitest';
 import {act,fireEvent,render,screen,waitFor,within} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../../src/App';
-import type {Api,History,Snapshot,Registry} from '../../src/contracts';
+import type {Api,Snapshot,Registry} from '../../src/contracts';
 
-import type {ProgressBasis,ProjectHistory} from '../../src/knowledge/contracts';
+import type {HistoryPoint,ProgressBasis,ProjectHistory} from '../../src/knowledge/contracts';
+import {knowledgeApi} from '../../src/knowledge/api';
 import {knowledgeFixture} from './knowledge-fixture';
 
 // jsdom에는 Canvas 렌더러가 없어 실제 표와 화면 데이터 흐름만 검사합니다.
@@ -17,13 +18,27 @@ vi.mock('echarts/core',()=>({
 
 function fixture() {
  const settings={schemaVersion:1,revision:1,attendanceEnabled:true,startTime:'08:10',endTime:'08:30',checkoutTime:'17:30',smartoneScript:'',autostartEnabled:false,retentionDays:7};
- const snapshot:Snapshot={now:'2026-11-17T08:15:00+09:00',registryRevision:1,daemons:[{id:'A',name:'A daemon',transportState:'unknown',activityState:'unknown',latencyMs:null,checkedAt:null,lastActivityAt:null,reason:'접근 권한을 확인해 주세요.',plan:[]}],projects:[{id:'p1',name:'DevDock',root:'D:/work/DevDock',total:5,verified:2,reportedComplete:1,inProgress:1,blocked:1,updatedAt:null,currentTask:'트레이 동작 구현',tasks:[]}],attendance:{date:'2026-11-17',state:'unknown',checkInTime:null,checkOutTime:null,lastCode:null,message:'서버 상태를 확인하지 않았습니다.',policy:settings,runs:[]},events:[],settings};
+ const snapshot:Snapshot={now:new Date(2026,10,17,8,15).toISOString(),registryRevision:1,daemons:[{id:'A',name:'A daemon',transportState:'unknown',activityState:'unknown',latencyMs:null,checkedAt:null,lastActivityAt:null,reason:'접근 권한을 확인해 주세요.',plan:[]}],projects:[{id:'p1',name:'DevDock',root:'D:/work/DevDock',total:5,verified:2,reportedComplete:1,inProgress:1,blocked:1,updatedAt:null,currentTask:'트레이 동작 구현',tasks:[]}],attendance:{date:'2026-11-17',state:'unknown',checkInTime:null,checkOutTime:null,lastCode:null,message:'서버 상태를 확인하지 않았습니다.',policy:settings,runs:[]},events:[],settings};
  let registry:Registry={schemaVersion:1,revision:1,projects:[{id:'p1',name:'DevDock',root:'D:/work/DevDock'}],monitors:[{id:'m1',name:'빌드 결과',kind:'structuredStatus',source:'status.json',projectId:'p1',enabled:true}],tasks:[],evidence:[]};
  const listeners=new Map<string,(value:unknown)=>void>();
  const api:Api={snapshot:vi.fn(async()=>snapshot),registry:vi.fn(async()=>registry),history:vi.fn(async()=>({monitorId:'A',points:[],progress:[]})),mutate:vi.fn(async(operation:any,revision)=>{if(revision!==registry.revision)throw new Error('revision conflict');if(operation.action==='remove'){if(operation.entity==='monitor')registry={...registry,revision:registry.revision+1,monitors:registry.monitors.map(m=>m.id===operation.id?{...m,archived:true}:m)};else {registry={...registry,revision:registry.revision+1,projects:registry.projects.map(p=>p.id===operation.id?{...p,archived:true}:p)};snapshot.projects=snapshot.projects.map(p=>p.id===operation.id?{...p,archived:true}:p);}}else if(operation.action==='upsert'){if(operation.entity==='monitor')registry={...registry,revision:registry.revision+1,monitors:registry.monitors.map(m=>m.id===operation.value.id?operation.value:m)};else {registry={...registry,revision:registry.revision+1,projects:registry.projects.map(p=>p.id===operation.value.id?operation.value:p)};snapshot.projects=snapshot.projects.map(p=>p.id===operation.value.id?{...p,...operation.value}:p);}}return registry;}),saveSettings:vi.fn(async()=>({ok:true})),attendance:vi.fn(async()=>({ok:true})),answerCheckin:vi.fn(async()=>({expired:false})),answerCheckout:vi.fn(async()=>({expired:false})),setAutostart:vi.fn(async()=>({ok:true})),refresh:vi.fn(async()=>({ok:true})),subscribe:vi.fn(async(name,callback)=>{listeners.set(name,callback);return()=>listeners.delete(name);})};
- return {snapshot,api,listeners,changeRegistry:()=>{registry={...registry,revision:registry.revision+1};}};
+ const knowledge=knowledgeFixture().api;
+ return {snapshot,api,knowledge,listeners,changeRegistry:()=>{registry={...registry,revision:registry.revision+1};}};
 }
+
+function dailyHistory(total:number,projectId='p1',from='2026-10-19',through='2026-11-17'):ProjectHistory {
+ const point:HistoryPoint={date:through,basisVersion:0,counts:{total,verified:1,reportedComplete:1,blocked:0},origin:'observed',coverage:'legacyUnknown',capturedAt:through+'T00:15:00+09:00',sourceSpans:[]};
+ return {projectId,basisId:'legacy',from,through,workEntries:[],points:[point],dailyPoints:[{...point,segmentId:'legacy'}]};
+}
+
 describe('DevDock dashboard',()=>{
+ beforeEach(()=>{
+  vi.spyOn(knowledgeApi,'history').mockImplementation(knowledgeFixture().api.history);
+ });
+ afterEach(()=>{
+  vi.mocked(knowledgeApi.history).mockRestore();
+ });
+
  it('shows the project introduction and material update time only in the overview row',async()=>{
   const {api,snapshot,listeners}=fixture();
   const project=snapshot.projects[0];
@@ -231,12 +246,16 @@ describe('DevDock dashboard',()=>{
   release();
   expect(await screen.findByRole('dialog',{name:/스마트원 출근/})).toBeInTheDocument();
  });
- it('opens restored history on the overview for a legacy project with a document basis',async()=>{
+ it('shows both versions of the snapshot’s managed basis in the unified overview chart',async()=>{
   const {api,snapshot,listeners}=fixture();
-  const basis:ProgressBasis={basisId:'nas',projectId:'p1',version:1,kind:'feature',name:'문서 진행 기준',tasks:[],authoritativeSourceIds:[],sourceVersionIds:[]};
+  Object.assign(snapshot.projects[0],{progressMode:'managed',progressBasisId:'active',progressBasisVersion:2});
+  const basis:ProgressBasis={basisId:'nas',projectId:'p1',version:1,kind:'feature',name:'다른 문서 기준',tasks:[],authoritativeSourceIds:[],sourceVersionIds:[]};
   const f=knowledgeFixture();
   const fallback=await f.api.progress('p1');
   const counts={total:118,verified:0,reportedComplete:18,inProgress:40,blocked:0};
+  const restored:HistoryPoint={date:'2026-11-16',basisVersion:1,counts,origin:'reconstructed',coverage:'complete',capturedAt:'2026-11-16T12:00:00Z',sourceSpans:[]};
+  const observed:HistoryPoint={...restored,date:'2026-11-17',basisVersion:2,counts:{...counts,total:127},origin:'observed',capturedAt:'2026-11-17T12:00:00Z'};
+  const overlapping:HistoryPoint={...restored,date:observed.date,counts:{...counts,total:999},capturedAt:observed.capturedAt};
   const knowledge=knowledgeFixture({
    execute:async<T,>(command:string)=>{
     if(command==='refresh_project_sources')return {sources:[]} as T;
@@ -245,119 +264,136 @@ describe('DevDock dashboard',()=>{
    },
    progress:vi.fn(async()=>({...fallback,projectId:'p1',basis,bases:[basis]})),
    history:vi.fn(async(projectId:string,basisId:string,from:string,through:string):Promise<ProjectHistory>=>({
-    projectId,basisId,from,through,workEntries:[],
-    points:[{date:through,basisVersion:1,counts,origin:'reconstructed',coverage:'complete',capturedAt:through+'T12:00:00Z',sourceSpans:[]}],
+    projectId,basisId,from,through,workEntries:[],points:[restored,overlapping,observed],
+    dailyPoints:[{...restored,segmentId:'v1'},{...observed,segmentId:'v2',boundary:'scopeChanged'}],
    })),
   }).api;
   const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
-  const basisSelect=await panel.findByRole('combobox',{name:'차트 진행 기준'});
-  expect(basisSelect).toHaveValue('nas');
+  const period=panel.getByText('기간 변경');
+  expect(period.closest('details')).not.toHaveAttribute('open');
+  await user.click(period);
   expect(panel.getByRole('combobox',{name:'기준별 차트 기간'})).toHaveValue('30');
-  expect(within(basisSelect).getByRole('option',{name:/이전 집계/})).toBeInTheDocument();
-  expect(panel.queryByRole('button',{name:/기준·과거 이력|이전 집계 차트/})).not.toBeInTheDocument();
+  expect(panel.queryByRole('combobox',{name:'차트 진행 기준'})).not.toBeInTheDocument();
+  expect(panel.queryByRole('combobox',{name:'차트 기준 버전'})).not.toBeInTheDocument();
   await user.click(await panel.findByText('일별 데이터 표'));
-  const restored=within(panel.getByRole('table').querySelector('tbody')!);
-  expect(restored.getByRole('cell',{name:'118'})).toBeInTheDocument();
-  expect(restored.getByRole('cell',{name:/복원/})).toBeInTheDocument();
+  const table=panel.getByRole('table');
+  const restoredRow=within(within(table).getByRole('button',{name:/2026-11-16/}).closest('tr')!);
+  expect(restoredRow.getByRole('cell',{name:'118'})).toBeVisible();
+  expect(restoredRow.getByRole('cell',{name:/복원/})).toBeVisible();
+  expect(restoredRow.getByRole('cell',{name:'v1'})).toBeVisible();
+  const observedRow=within(within(table).getByRole('button',{name:/2026-11-17/}).closest('tr')!);
+  expect(observedRow.getByRole('cell',{name:'127'})).toBeVisible();
+  expect(observedRow.getByRole('cell',{name:'v2'})).toBeVisible();
+  expect(within(table).queryByRole('cell',{name:'999'})).not.toBeInTheDocument();
   expect(api.history).not.toHaveBeenCalled();
-  expect(knowledge.progress).toHaveBeenCalledTimes(1);
-  expect(knowledge.history).toHaveBeenCalledTimes(1);
-  await act(async()=>{snapshot.now='2026-11-18T08:15:00+09:00';listeners.get('dashboard-updated')!(null);});
-  expect(knowledge.progress).toHaveBeenCalledTimes(1);
+  expect(knowledge.progress).not.toHaveBeenCalled();
+  expect(knowledge.history).toHaveBeenCalledExactlyOnceWith('p1','active','2026-10-19','2026-11-17');
+  await act(async()=>{snapshot.now=new Date(2026,10,18,0,15).toISOString();listeners.get('dashboard-updated')!(null);});
   expect(knowledge.history).toHaveBeenCalledTimes(1);
   const chart=panel.getByRole('img',{name:'프로젝트 일별 진행현황 차트'});
-  await user.click(panel.getByRole('button',{name:'기준별 차트 새로고침'}));
-  await waitFor(()=>expect(knowledge.history).toHaveBeenCalledTimes(2));
-  expect(knowledge.progress).toHaveBeenCalledTimes(2);
+  await user.click(panel.getByRole('button',{name:'일별 차트 새로고침'}));
+  await waitFor(()=>expect(knowledge.history).toHaveBeenLastCalledWith('p1','active','2026-10-20','2026-11-18'));
+  expect(knowledge.history).toHaveBeenCalledTimes(2);
+  expect(knowledge.progress).not.toHaveBeenCalled();
   expect(panel.getByRole('img',{name:'프로젝트 일별 진행현황 차트'})).toBe(chart);
+  expect(panel.getByRole('table')).toBe(table);
+  await user.click(screen.getByRole('button',{name:'전체 보기'}));
+  await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));
+  expect(screen.queryByText('진행 이력을 불러오는 중입니다.')).not.toBeInTheDocument();
+  expect(screen.queryByRole('heading',{name:'프로젝트 진행 추이'})).not.toBeInTheDocument();
  });
 
- it('retains observed history if the document basis cannot be read',async()=>{
+ it('reads legacy observations even if the project progress view cannot be read',async()=>{
   const {api}=fixture();
-  const knowledge=knowledgeFixture({progress:vi.fn(async()=>{throw new Error('document offline');})}).api;
+  const knowledge=knowledgeFixture({
+   progress:vi.fn(async()=>{throw new Error('document offline');}),
+   history:vi.fn(async()=>dailyHistory(42)),
+  }).api;
   render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
-  await waitFor(()=>expect(api.history).toHaveBeenCalledExactlyOnceWith('p1',168));
-  expect(panel.getByRole('combobox',{name:'진행현황 기간'})).toHaveValue('7');
-  expect(panel.queryByRole('button',{name:/기준·과거 이력|이전 집계 차트/})).not.toBeInTheDocument();
+  expect(await panel.findByRole('img',{name:'프로젝트 일별 진행현황 차트'})).toBeVisible();
+  expect(knowledge.history).toHaveBeenCalledExactlyOnceWith('p1','legacy','2026-10-19','2026-11-17');
+  expect(knowledge.progress).not.toHaveBeenCalled();
+  expect(api.history).not.toHaveBeenCalled();
  });
 
  it('queries only the selected overview project for seven or thirty days',async()=>{
-  const {api,snapshot}=fixture();
+  const {api,knowledge,snapshot}=fixture();
   snapshot.projects.push({...snapshot.projects[0],id:'p2',name:'보안 점검과 운영 준비 현황'});
-  const user=userEvent.setup();render(<App api={api}/>);
+  const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=await screen.findByRole('region',{name:'프로젝트 일별 진행현황'});
   expect(screen.queryByText('런타임 관측 이력')).not.toBeInTheDocument();
   expect(screen.queryByRole('button',{name:'응답시간'})).not.toBeInTheDocument();
   const project=within(panel).getByRole('combobox',{name:'진행현황 프로젝트'});
   expect(project).toHaveValue('p1');
-  await waitFor(()=>expect(api.history).toHaveBeenCalledExactlyOnceWith('p1',168));
+  await waitFor(()=>expect(knowledge.history).toHaveBeenCalledExactlyOnceWith('p1','legacy','2026-10-19','2026-11-17'));
   await user.selectOptions(project,'p2');
   expect(screen.getByRole('button',{name:'보안 점검과 운영 준비 현황 일별 진행현황 보기',pressed:true})).toBeVisible();
   expect(screen.getByRole('button',{name:'DevDock 일별 진행현황 보기',pressed:false})).toBeVisible();
-  await waitFor(()=>expect(api.history).toHaveBeenLastCalledWith('p2',168));
-  await user.selectOptions(within(panel).getByRole('combobox',{name:'진행현황 기간'}),'30');
-  await waitFor(()=>expect(api.history).toHaveBeenLastCalledWith('p2',720));
-  expect(vi.mocked(api.history).mock.calls).toEqual([['p1',168],['p2',168],['p2',720]]);
+  await user.click(within(panel).getByText('기간 변경'));
+  await user.selectOptions(within(panel).getByRole('combobox',{name:'기준별 차트 기간'}),'7');
+  await waitFor(()=>expect(vi.mocked(knowledge.history).mock.calls).toEqual([
+   ['p1','legacy','2026-10-19','2026-11-17'],
+   ['p2','legacy','2026-10-19','2026-11-17'],
+   ['p2','legacy','2026-11-11','2026-11-17'],
+  ]));
+  expect(api.history).not.toHaveBeenCalled();
  });
 
  it('distinguishes an overview history failure from an empty history and retries it',async()=>{
-  const {api}=fixture();vi.mocked(api.history).mockRejectedValueOnce(new Error('기록 조회 실패'));
-  const user=userEvent.setup();render(<App api={api}/>);
+  const {api,knowledge}=fixture();
+  vi.mocked(knowledge.history).mockRejectedValueOnce(new Error('기록 조회 실패'));
+  const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
   expect(await panel.findByRole('alert')).toHaveTextContent('기록 조회 실패');
   expect(panel.queryByText(/기록이 아직 없습니다|아직 기록/)).not.toBeInTheDocument();
   await user.click(panel.getByRole('button',{name:'다시 조회'}));
   await waitFor(()=>expect(panel.queryByRole('alert')).not.toBeInTheDocument());
   expect(await panel.findByText(/기록이 아직 없습니다|아직 기록/)).toBeInTheDocument();
-  expect(api.history).toHaveBeenCalledTimes(2);
+  expect(knowledge.history).toHaveBeenCalledTimes(2);
  });
 
  it('retains the displayed period, canvas and open table through a failed period change and retry',async()=>{
-  const {api,snapshot}=fixture();
-  snapshot.now=new Date(2026,10,17,0,15).toISOString();
-  const history=(total:number):History=>({monitorId:'p1',points:[],progress:[],dailyProgress:[
-   {projectId:'p1',date:'2026-11-17',at:snapshot.now,total,verified:1,reportedComplete:1},
-  ]});
+  const {api,knowledge}=fixture();
   let rejectPeriod!:(reason:Error)=>void;
-  vi.mocked(api.history).mockResolvedValueOnce(history(7))
+  vi.mocked(knowledge.history).mockResolvedValueOnce(dailyHistory(30))
    .mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectPeriod=reject;}))
-   .mockResolvedValueOnce(history(30));
+   .mockResolvedValueOnce(dailyHistory(7,'p1','2026-11-11'));
   const user=userEvent.setup();
-  render(<App api={api}/>);
+  render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
   await user.click(await panel.findByText('일별 데이터 표'));
   const chart=panel.getByRole('img',{name:'프로젝트 일별 진행현황 차트'});
   const table=panel.getByRole('table');
-  await user.selectOptions(panel.getByRole('combobox',{name:'진행현황 기간'}),'30');
-  expect(panel.getByRole('status')).toHaveTextContent('최근 7일 표시 중 · 최근 30일 불러오는 중');
+  await user.click(panel.getByText('기간 변경'));
+  await user.selectOptions(panel.getByRole('combobox',{name:'기준별 차트 기간'}),'7');
+  expect(panel.getByRole('status')).toHaveTextContent('2026-10-19 ~ 2026-11-17 표시 중 · 2026-11-11 ~ 2026-11-17 불러오는 중');
   expect(panel.getByRole('img')).toBe(chart);
-  expect(within(table).getAllByRole('row')).toHaveLength(8);
+  expect(within(table).getAllByRole('row')).toHaveLength(31);
   await act(async()=>rejectPeriod(new Error('기간 조회 실패')));
   expect(panel.getByRole('alert')).toHaveTextContent('기간 조회 실패');
   expect(panel.getByRole('img')).toBe(chart);
-  expect(within(table).getByRole('cell',{name:'7'})).toBeVisible();
-  await user.click(panel.getByRole('button',{name:'다시 조회'}));
-  await waitFor(()=>expect(within(table).getAllByRole('row')).toHaveLength(31));
-  expect(panel.getByRole('img')).toBe(chart);
   expect(within(table).getByRole('cell',{name:'30'})).toBeVisible();
-  expect(api.history).toHaveBeenLastCalledWith('p1',720);
+  await user.click(panel.getByRole('button',{name:'다시 조회'}));
+  await waitFor(()=>expect(within(table).getAllByRole('row')).toHaveLength(8));
+  expect(panel.getByRole('img')).toBe(chart);
+  expect(panel.getByRole('table')).toBe(table);
+  expect(within(table).getByRole('cell',{name:'7'})).toBeVisible();
+  expect(knowledge.history).toHaveBeenLastCalledWith('p1','legacy','2026-11-11','2026-11-17');
  });
 
  it('keeps daily data until manual refresh despite background updates',async()=>{
-  const {api,snapshot,listeners}=fixture();
-  snapshot.now=new Date(2026,10,17,0,15).toISOString();
+  const {api,knowledge,snapshot,listeners}=fixture();
   Object.assign(snapshot.projects[0],{trackingBasis:'결제 회귀 검증 체크리스트',sourceCapturedAt:'2026-11-16T07:00:00Z'});
-  const point={projectId:'p1',date:'2026-11-17',at:snapshot.now,total:13,verified:4,reportedComplete:3,trackingBasis:'회귀 검증 사례',sourceCapturedAt:'2026-11-16T07:00:00Z'};
-  const history=(total:number):History=>({monitorId:'p1',points:[],progress:[],dailyProgress:[{...point,total}]});
-  let resolveOld!:(response:History)=>void;
-  vi.mocked(api.history).mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve;})).mockResolvedValueOnce(history(13));
-  const user=userEvent.setup();render(<App api={api}/>);
+  let resolveOld!:(response:ProjectHistory)=>void;
+  vi.mocked(knowledge.history).mockImplementationOnce(()=>new Promise(resolve=>{resolveOld=resolve;})).mockResolvedValueOnce(dailyHistory(13));
+  const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
-  await waitFor(()=>expect(api.history).toHaveBeenCalledTimes(1));
+  await waitFor(()=>expect(knowledge.history).toHaveBeenCalledTimes(1));
   await act(async()=>{listeners.get('dashboard-updated')!(null);});
-  await act(async()=>{resolveOld(history(999));});
+  expect(knowledge.history).toHaveBeenCalledTimes(1);
+  await act(async()=>{resolveOld(dailyHistory(999));});
   await user.click(await panel.findByText(/일별 데이터 표/));
   const table=within(panel.getByRole('table'));
   expect(table.getByRole('cell',{name:'999'})).toBeInTheDocument();
@@ -409,20 +445,18 @@ describe('DevDock dashboard',()=>{
  });
 
  it('shows a delayed daily history response',async()=>{
-  const {api,snapshot}=fixture();
-  snapshot.now=new Date(2026,10,17,0,15).toISOString();
-  const point={projectId:'p1',date:'2026-11-17',at:snapshot.now,total:42,verified:4,reportedComplete:3};
-  let resolveHistory!:(value:History)=>void;
-  const pendingHistory=new Promise<History>(resolve=>{resolveHistory=resolve;});
-  vi.mocked(api.history).mockReturnValueOnce(pendingHistory).mockReturnValue(new Promise(()=>{}));
+  const {api,knowledge}=fixture();
+  let resolveHistory!:(value:ProjectHistory)=>void;
+  const pendingHistory=new Promise<ProjectHistory>(resolve=>{resolveHistory=resolve;});
+  vi.mocked(knowledge.history).mockReturnValueOnce(pendingHistory).mockReturnValue(new Promise(()=>{}));
   vi.useFakeTimers();
   try{
-   await act(async()=>{render(<App api={api}/>);});
+   await act(async()=>{render(<App api={api} knowledge={knowledge}/>);});
    await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
-   expect(api.history).toHaveBeenCalledTimes(1);
+   expect(knowledge.history).toHaveBeenCalledTimes(1);
    await act(async()=>{
     await vi.advanceTimersByTimeAsync(1000);
-    resolveHistory({monitorId:'p1',points:[],progress:[],dailyProgress:[point]});
+    resolveHistory(dailyHistory(42));
    });
    const panel=within(screen.getByRole('region',{name:'프로젝트 일별 진행현황'}));
    expect(panel.getByText('일별 데이터 표')).toBeInTheDocument();
@@ -435,17 +469,15 @@ describe('DevDock dashboard',()=>{
  });
 
  it('switches daily history from an overview row and ignores stale results',async()=>{
-  const {api,snapshot}=fixture();
-  snapshot.now=new Date(2026,10,17,0,15).toISOString();
+  const {api,knowledge,snapshot}=fixture();
   snapshot.projects.push({...snapshot.projects[0],id:'p2',name:'다른 프로젝트'});
-  const history=(id:string,total:number):History=>({monitorId:id,points:[],progress:[],dailyProgress:[{projectId:id,date:'2026-11-17',at:snapshot.now,total,verified:0,reportedComplete:0}]});
-  let resolveProject!:(value:History)=>void;
-  let resolvePeriod!:(value:History)=>void;
-  vi.mocked(api.history)
+  let resolveProject!:(value:ProjectHistory)=>void;
+  let resolvePeriod!:(value:ProjectHistory)=>void;
+  vi.mocked(knowledge.history)
    .mockImplementationOnce(()=>new Promise(resolve=>{resolveProject=resolve;}))
    .mockImplementationOnce(()=>new Promise(resolve=>{resolvePeriod=resolve;}))
-   .mockResolvedValue(history('p2',42));
-  const user=userEvent.setup();render(<App api={api}/>);
+   .mockResolvedValue(dailyHistory(42,'p2','2026-11-11'));
+  const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
   const rows=within(screen.getByRole('region',{name:'프로젝트 진행상황'}));
   const other=rows.getByText('다른 프로젝트',{selector:'strong'});
@@ -454,26 +486,29 @@ describe('DevDock dashboard',()=>{
   expect(rows.getByRole('button',{name:'다른 프로젝트 일별 진행현황 보기',pressed:true})).toHaveFocus();
   expect(rows.getByRole('button',{name:'DevDock 일별 진행현황 보기',pressed:false})).toBeVisible();
   expect(panel.getByRole('combobox',{name:'진행현황 프로젝트'})).toHaveValue('p2');
-  await user.selectOptions(panel.getByRole('combobox',{name:'진행현황 기간'}),'30');
+  await user.click(panel.getByText('기간 변경'));
+  await user.selectOptions(panel.getByRole('combobox',{name:'기준별 차트 기간'}),'7');
   await user.click(await panel.findByText('일별 데이터 표'));
   const table=within(panel.getByRole('table'));
   expect(table.getByRole('cell',{name:'42'})).toBeInTheDocument();
-  await act(async()=>{resolvePeriod(history('p2',98));resolveProject(history('p1',99));});
+  await act(async()=>{resolvePeriod(dailyHistory(98,'p2'));resolveProject(dailyHistory(99));});
   expect(table.getByRole('cell',{name:'42'})).toBeInTheDocument();
   expect(table.queryByRole('cell',{name:/98|99/})).not.toBeInTheDocument();
  });
 
  it('reselects an active project when the chosen project is removed',async()=>{
-  const {api,snapshot,listeners}=fixture();
+  const {api,knowledge,snapshot,listeners}=fixture();
   snapshot.projects.push({...snapshot.projects[0],id:'p2',name:'다른 프로젝트'});
-  const user=userEvent.setup();render(<App api={api}/>);
+  const user=userEvent.setup();render(<App api={api} knowledge={knowledge}/>);
   const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
   const project=panel.getByRole('combobox',{name:'진행현황 프로젝트'});
   await user.selectOptions(project,'p2');
+  await waitFor(()=>expect(knowledge.history).toHaveBeenLastCalledWith('p2','legacy','2026-10-19','2026-11-17'));
   snapshot.projects[1]={...snapshot.projects[1],archived:true};
   await act(async()=>{listeners.get('dashboard-updated')!(null);});
   expect(project).toHaveValue('p1');
-  await waitFor(()=>expect(api.history).toHaveBeenLastCalledWith('p1',168));
+  await waitFor(()=>expect(knowledge.history).toHaveBeenLastCalledWith('p1','legacy','2026-10-19','2026-11-17'));
+  expect(knowledge.history).toHaveBeenCalledTimes(3);
   snapshot.projects=[];
   await act(async()=>{listeners.get('dashboard-updated')!(null);});
   expect(panel.queryByRole('combobox',{name:'진행현황 프로젝트'})).not.toBeInTheDocument();
@@ -554,19 +589,19 @@ describe('DevDock dashboard',()=>{
 
  it('retains edit input and base revision after registry changes',async()=>{const {api,listeners,changeRegistry}=fixture();const user=userEvent.setup();render(<App api={api}/>);await screen.findByRole('button',{name:'DevDock 일별 진행현황 보기'});await user.click(screen.getByRole('button',{name:/^프로젝트 1/}));await user.click(screen.getByRole('button',{name:'DevDock 상세 열기'}));await user.click(screen.getByRole('button',{name:'프로젝트 수정'}));const name=screen.getByLabelText('이름');await user.clear(name);await user.type(name,'작성 중');changeRegistry();listeners.get('dashboard-updated')!(null);await waitFor(()=>expect(api.registry).toHaveBeenCalledTimes(2));await user.click(screen.getByRole('button',{name:'저장'}));expect(await screen.findByRole('alert')).toHaveTextContent(/충돌|conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');await act(async()=>{listeners.get('dashboard-updated')!(null);});expect(screen.getByRole('alert')).toHaveTextContent(/conflict/);expect(screen.getByLabelText('이름')).toHaveValue('작성 중');});
  it('keeps an open form and save error without refreshing while idle',async()=>{
-  const {api}=fixture();
+  const {api,knowledge}=fixture();
   vi.mocked(api.mutate).mockRejectedValueOnce(new Error('등록할 수 없습니다.'));
   vi.useFakeTimers();
   try{
-   await act(async()=>{render(<App api={api}/>);});
-   expect(api.history).toHaveBeenCalledExactlyOnceWith('p1',168);
+   await act(async()=>{render(<App api={api} knowledge={knowledge}/>);});
+   expect(knowledge.history).toHaveBeenCalledExactlyOnceWith('p1','legacy','2026-10-19','2026-11-17');
    fireEvent.click(screen.getByRole('button',{name:'프로젝트 연결'}));
    fireEvent.change(screen.getByLabelText('이름'),{target:{value:'작성 중인 프로젝트'}});
    fireEvent.change(screen.getByLabelText('프로젝트 폴더'),{target:{value:'C:/projects/review'}});
    await act(async()=>{fireEvent.click(within(screen.getByRole('dialog')).getByRole('button',{name:'연결'}));});
    expect(screen.getByRole('alert')).toHaveTextContent('등록할 수 없습니다.');
    await act(async()=>{await vi.advanceTimersByTimeAsync(5000);});
-   expect(api.history).toHaveBeenCalledTimes(1);
+   expect(knowledge.history).toHaveBeenCalledTimes(1);
    expect(api.snapshot).toHaveBeenCalledTimes(1);
    expect(screen.getByRole('alert')).toHaveTextContent('등록할 수 없습니다.');
    expect(within(screen.getByRole('dialog')).getByLabelText('이름')).toHaveValue('작성 중인 프로젝트');

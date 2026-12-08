@@ -205,6 +205,92 @@ describe('DailyProgressChart', () => {
     expect(instance.isDisposed()).toBe(true);
   });
 
+  it('updates all segments under one legend and removes obsolete lines on refresh', async () => {
+    const user = userEvent.setup();
+    const echarts = await vi.importActual<typeof import('echarts')>('echarts');
+    echarts.setPlatformAPI({measureText: text => ({width: text.length * 8})});
+    const instance = echarts.init(null, undefined, {renderer: 'svg', ssr: true, width: 640, height: 260});
+    chart.init.mockReturnValue(instance);
+    const earlier = point('2026-03-04', {segmentId: 'earlier'});
+    const middle = point('2026-03-06', {segmentId: 'earlier', total: 7});
+    const latest = point(today, {segmentId: 'latest', boundary: 'scopeChanged', total: 12});
+    const view = (points: DailyProgressPoint[]) => <DailyProgressChart
+      points={points} days={7} today={today} projectName="DevDock"
+    />;
+    const {rerender} = render(view([earlier, middle]));
+    await waitFor(() => expect(instance.getOption().series).toHaveLength(4));
+    const legend = screen.getByRole('group', {name: '차트 계열'});
+    await user.click(within(legend).getByRole('button', {name: '전체 작업'}));
+    rerender(view([earlier, middle, latest]));
+
+    const options = instance.getOption() as {series: Array<{name: string; data: Array<number | null>; connectNulls: boolean}>};
+    const totalSeries = options.series.filter(series => series.name === '전체 작업');
+    expect(options.series).toHaveLength(8);
+    expect(totalSeries).toMatchObject([
+      {connectNulls: true, data: [4, null, 7, null, null, null, null]},
+      {connectNulls: true, data: [null, null, null, null, null, null, 12]},
+    ]);
+    expect(instance.getOption()).toMatchObject({legend: [{selected: {'전체 작업': false}}]});
+    expect(within(legend).getAllByRole('button')).toHaveLength(4);
+
+    rerender(view([earlier, middle]));
+    expect(instance.getOption()).toMatchObject({legend: [{selected: {'전체 작업': false}}]});
+    expect(instance.getOption().series).toHaveLength(4);
+    expect(chart.init).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the same boundary, origin, revision and metrics in the chart, table and selected day', async () => {
+    const user = userEvent.setup();
+    const onSelectDate = vi.fn();
+    const changed = '2026-03-07';
+    const points = [
+      point('2026-03-04', {segmentId: 'earlier', origin: 'observed', basisVersion: 1}),
+      point(changed, {segmentId: 'changed', boundary: 'scopeChanged', origin: 'reconstructed', basisVersion: 2, verified: 3}),
+      point(today, {segmentId: 'unknown', boundary: 'scopeUnknown', origin: 'correction', basisVersion: 0, total: 8}),
+    ];
+    render(<DailyProgressChart
+      points={points} days={7} today={today} projectName="DevDock" provenance onSelectDate={onSelectDate}
+    />);
+    const figure = screen.getByRole('img', {name: '프로젝트 일별 진행현황 차트'});
+    const change = '집계 범위 변경 · 전체 4개 → 4개';
+    const unknown = '이전 집계 범위 확인 불가 · 전체 8개';
+    expect(figure).toHaveAccessibleDescription(expect.stringContaining(changed + ' ' + change));
+    expect(figure).toHaveAccessibleDescription(expect.stringContaining(today + ' ' + unknown));
+
+    await waitFor(() => expect(chart.setOption).toHaveBeenCalled());
+    const formatter = chart.setOption.mock.lastCall?.[0].tooltip.formatter;
+    expect(formatter([{dataIndex: 3}])).toContain(change + '\n전체 작업 4\n검증 완료 3');
+    expect(formatter([{dataIndex: 3}])).toContain('문서 복원 · 기준 v2');
+    expect(formatter([{dataIndex: 6}])).toContain('명시적 보정 · 기준 미기록\n' + unknown);
+    expect(formatter([{dataIndex: 1}])).toBe('2026-03-05\n미수집');
+
+    await user.click(screen.getByText('일별 데이터 표'));
+    const table = screen.getByRole('table');
+    const changeRow = within(table).getByRole('row', {name: /^2026-03-07/});
+    expect(changeRow).toHaveTextContent(change);
+    expect(within(changeRow).getByRole('cell', {name: '문서 복원'})).toBeInTheDocument();
+    expect(within(changeRow).getByRole('cell', {name: 'v2'})).toBeInTheDocument();
+    expect(within(table).getByRole('row', {name: /^2026-03-10/})).toHaveTextContent(unknown);
+    within(changeRow).getByRole('button', {name: changed + ' 근거 보기'}).focus();
+    await user.keyboard('{Enter}');
+    const selected = screen.getByRole('region', {name: '선택한 날짜 진행 수치'});
+    expect(selected).toHaveTextContent(changed);
+    expect(selected).toHaveTextContent('문서 복원 · 기준 v2');
+    expect(selected).toHaveTextContent(change);
+    expect(within(selected).getAllByRole('definition').map(value => value.textContent)).toEqual(['4', '3', '2', '미기록']);
+    expect(onSelectDate).toHaveBeenLastCalledWith(changed);
+
+    const missingDate = '2026-03-05';
+    const missingRow = within(table).getByRole('row', {name: new RegExp('^' + missingDate)});
+    expect(within(missingRow).getByRole('cell', {name: '미수집'})).toBeVisible();
+    within(missingRow).getByRole('button', {name: missingDate + ' 근거 보기'}).focus();
+    await user.keyboard('{Enter}');
+    expect(onSelectDate).toHaveBeenLastCalledWith(missingDate);
+    expect(selected).toHaveTextContent(missingDate);
+    expect(selected).toHaveTextContent('미수집');
+    expect(within(selected).queryByRole('definition')).toBeNull();
+  });
+
   it('renders line-only metric swatches and keeps point shapes tied to the source of the record', async () => {
     const echarts = await vi.importActual<typeof import('echarts')>('echarts');
     echarts.setPlatformAPI({measureText: text => ({width: text.length * 8})});

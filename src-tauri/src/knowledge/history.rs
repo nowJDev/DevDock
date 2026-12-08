@@ -1,5 +1,6 @@
 // 과거 업무의 선택 반영과 취소를 감사 기록과 SQLite 트랜잭션으로 처리한다.
 use super::{
+    daily_history::{self, StoredPoint},
     err, jobs,
     models::SourceSpan,
     now, parser,
@@ -389,7 +390,7 @@ impl KnowledgeService {
                     } else {
                         "reconstructed"
                     };
-                    let point = json!({"date":date,"basisVersion":basis["version"],"counts":counts,"origin":origin,"coverage":"complete","sourceSpans":spans,"capturedAt":now()});
+                    let point = json!({"date":date,"basisVersion":basis["version"],"counts":counts,"origin":origin,"coverage":"complete","sourceSpans":spans,"capturedAt":now(),"scopeFingerprint":daily_history::fingerprint(&snapshot)});
                     tx.execute("INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",params![Uuid::new_v4().to_string(),project,basis_id,basis["version"].as_i64(),date,counts["total"].as_i64(),counts["verified"].as_i64(),counts["reportedComplete"].as_i64(),origin,batch_id,point.to_string()]).map_err(err)?;
                 }
                 ("current", "currentTaskUpdate") => {
@@ -676,41 +677,43 @@ impl KnowledgeService {
         if end < start || (end - start).num_days() >= 366 {
             return Err("history range must be 1..366 days".into());
         }
-        let c = self.db()?;
-        let mut raw = if basis == "legacy" {
-            legacy_points(&c, project, from, through)?
+        let mut connection = self.db()?;
+        let c = connection.transaction().map_err(err)?;
+        let mut stored = if basis == "legacy" {
+            legacy_observations(&c, project, from, through)?
+                .into_iter()
+                .map(|point| StoredPoint {
+                    point,
+                    batch_id: None,
+                })
+                .collect()
         } else {
             let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM progress_bases WHERE project_id=?1 AND basis_id=?2)",params![project,basis],|r|r.get(0)).map_err(err)?;
             if !exists {
                 return Err("basis missing".into());
             }
-            let mut q=c.prepare("SELECT p.payload FROM project_progress_points p LEFT JOIN import_batches b USING(batch_id) WHERE p.project_id=?1 AND p.basis_id=?2 AND p.date BETWEEN ?3 AND ?4 AND (p.batch_id IS NULL OR b.active=1) ORDER BY p.rowid").map_err(err)?;
+            let mut q=c.prepare("SELECT p.payload,p.batch_id FROM project_progress_points p LEFT JOIN import_batches b USING(batch_id) WHERE p.project_id=?1 AND p.basis_id=?2 AND p.date BETWEEN ?3 AND ?4 AND (p.batch_id IS NULL OR b.active=1) ORDER BY p.rowid").map_err(err)?;
             let rows = q
                 .query_map(params![project, basis, from, through], |r| {
-                    r.get::<_, String>(0)
+                    Ok((r.get::<_, String>(0)?, r.get(1)?))
                 })
                 .map_err(err)?
-                .map(|v| serde_json::from_str::<Value>(&v.map_err(err)?).map_err(err))
+                .map(|row| {
+                    let (payload, batch_id) = row.map_err(err)?;
+                    let point = serde_json::from_str(&payload).map_err(err)?;
+                    Ok(StoredPoint { point, batch_id })
+                })
                 .collect::<Result<Vec<_>>>()?;
             rows
         };
-        for point in &mut raw {
+        for StoredPoint { point, .. } in &mut stored {
             if point["coverage"] == "legacyUnknown" && point["inProgressRecorded"] != true {
                 point["counts"]["inProgress"] = Value::Null;
             }
         }
+        let daily = daily_history::timeline(&c, project, basis, &stored)?;
+        let mut raw = stored.into_iter().map(|row| row.point).collect::<Vec<_>>();
         let mut selected = BTreeMap::<(String, i64), Value>::new();
-        let rank = |v: &Value| match v["origin"].as_str() {
-            Some("correction") => 3,
-            Some("observed") => 2,
-            Some("reconstructed") if v["approvedCurrent"] == true => 2,
-            _ => 1,
-        };
-        let captured_at = |point: &Value| {
-            point["capturedAt"]
-                .as_str()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        };
         for point in &raw {
             let key = (
                 point["date"]
@@ -722,8 +725,7 @@ impl KnowledgeService {
                     .ok_or("point basis version missing")?,
             );
             if selected.get(&key).is_none_or(|old| {
-                rank(point) > rank(old)
-                    || (rank(point) == rank(old) && captured_at(point) >= captured_at(old))
+                daily_history::precedence(point) >= daily_history::precedence(old)
             }) {
                 selected.insert(key, point.clone());
             }
@@ -734,9 +736,12 @@ impl KnowledgeService {
             .map_err(err)?
             .map(|v| serde_json::from_str::<Value>(&v.map_err(err)?).map_err(err))
             .collect::<Result<Vec<_>>>()?;
+        if basis == "legacy" {
+            raw.retain(|point| daily_history::valid_total(point).is_some());
+        }
         raw.sort_by_key(|p| p["date"].as_str().unwrap_or("").to_owned());
         Ok(
-            json!({"projectId":project,"basisId":basis,"from":from,"through":through,"points":selected.into_values().collect::<Vec<_>>(),"comparisons":raw,"workEntries":work}),
+            json!({"projectId":project,"basisId":basis,"from":from,"through":through,"points":selected.into_values().collect::<Vec<_>>(),"comparisons":raw,"workEntries":work,"dailyPoints":daily}),
         )
     }
 }
@@ -751,12 +756,8 @@ fn record_approved_current(
     let version = job["basisVersion"]
         .as_i64()
         .ok_or("approval version missing")?;
-    let counts = progress::counts(&progress::load_basis_version(
-        c,
-        project,
-        basis,
-        Some(version),
-    )?);
+    let definition = progress::load_basis_version(c, project, basis, Some(version))?;
+    let counts = progress::counts(&definition);
     let captured_at = chrono::Local::now();
     let date = captured_at.date_naive().to_string();
     let mut seen = HashSet::new();
@@ -764,7 +765,7 @@ fn record_approved_current(
     let point = json!({
         "date":date, "basisVersion":version, "counts":counts, "origin":"reconstructed",
         "coverage":"complete", "approvedCurrent":true, "sourceSpans":spans,
-        "capturedAt":captured_at.to_rfc3339(),
+        "capturedAt":captured_at.to_rfc3339(), "scopeFingerprint":daily_history::fingerprint(&definition),
     });
     c.execute(
         "INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'reconstructed',?9,?10)",
@@ -819,28 +820,71 @@ fn legacy_archive_hash(points: &Value) -> String {
         if point["inProgressRecorded"] != true {
             point["counts"]["inProgress"] = json!(0);
         }
+        if let Some(fields) = point.as_object_mut() {
+            fields.remove("trackingBasis");
+            fields.remove("sourceCapturedAt");
+        }
     }
     super::scanner::sha256(normalized.to_string().as_bytes())
 }
 
 fn legacy_points(c: &Connection, project: &str, from: &str, through: &str) -> Result<Vec<Value>> {
-    let mut q=c.prepare("SELECT date,at,total,verified,reported,in_progress FROM daily_progress WHERE project_id=?1 AND date BETWEEN ?2 AND ?3 UNION ALL SELECT collected_date,at,total,verified,reported,in_progress FROM progress WHERE project_id=?1 ORDER BY 2").map_err(err)?;
+    let mut latest = BTreeMap::<String, Value>::new();
+    for point in legacy_observations(c, project, from, through)? {
+        let date = point["date"]
+            .as_str()
+            .ok_or("point date missing")?
+            .to_owned();
+        if latest.get(&date).is_none_or(|previous| {
+            daily_history::precedence(&point) >= daily_history::precedence(previous)
+        }) {
+            latest.insert(date, point);
+        }
+    }
+    Ok(latest.into_values().collect())
+}
+
+fn legacy_observations(
+    c: &Connection,
+    project: &str,
+    from: &str,
+    through: &str,
+) -> Result<Vec<Value>> {
+    let mut q = c.prepare(
+        "SELECT date,at,total,verified,reported,in_progress,tracking_basis,source_captured_at
+           FROM daily_progress WHERE project_id=?1 AND date BETWEEN ?2 AND ?3
+         UNION ALL
+         SELECT collected_date,at,total,verified,reported,in_progress,NULL,NULL FROM progress
+          WHERE project_id=?1 AND (collected_date BETWEEN ?2 AND ?3 OR
+                (collected_date IS NULL AND (julianday(at) IS NULL OR
+                 (julianday(at)>=julianday(?2,'-1 day') AND julianday(at)<julianday(?3,'+2 days')))))
+         ORDER BY 2",
+    ).map_err(err)?;
     let rows = q
         .query_map(params![project, from, through], |r| {
             Ok((
                 r.get::<_, Option<String>>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
                 r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })
         .map_err(err)?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(err)?;
-    let mut points = BTreeMap::new();
-    for (date, at, total, verified, reported, in_progress) in rows {
+    let mut observations: BTreeMap<_, (usize, Value)> = BTreeMap::new();
+    for (
+        index,
+        (date, at, total, verified, reported, in_progress, tracking_basis, source_captured_at),
+    ) in rows.into_iter().enumerate()
+    {
+        let (Some(total), Some(verified), Some(reported)) = (total, verified, reported) else {
+            continue;
+        };
         let Ok(time) = chrono::DateTime::parse_from_rfc3339(&at) else {
             continue;
         };
@@ -849,16 +893,28 @@ fn legacy_points(c: &Connection, project: &str, from: &str, through: &str) -> Re
         if date.as_str() < from || date.as_str() > through {
             continue;
         }
-        let old = points
-            .get(&date)
-            .map(|v: &(chrono::DateTime<chrono::FixedOffset>, Value)| v.0);
-        if old.is_none_or(|old| time >= old) {
-            let mut point = json!({"date":date,"basisVersion":0,"counts":{"total":total,"verified":verified,"reportedComplete":reported,"inProgress":in_progress,"blocked":0},"origin":"observed","coverage":"legacyUnknown","sourceSpans":[],"capturedAt":at});
-            if in_progress.is_some() {
-                point["inProgressRecorded"] = json!(true);
-            }
-            points.insert(date, (time, point));
+        let key = (date.clone(), time, total, verified, reported, in_progress);
+        let mut point = json!({"date":date,"basisVersion":0,"counts":{"total":total,"verified":verified,"reportedComplete":reported,"inProgress":in_progress,"blocked":0},"origin":"observed","coverage":"legacyUnknown","sourceSpans":[],"capturedAt":at});
+        if in_progress.is_some() {
+            point["inProgressRecorded"] = json!(true);
         }
+        if let Some(tracking_basis) = tracking_basis {
+            point["trackingBasis"] = json!(tracking_basis);
+        }
+        if let Some(source_captured_at) = source_captured_at {
+            point["sourceCapturedAt"] = json!(source_captured_at);
+        }
+        if let Some((_, previous)) = observations.get(&key) {
+            // 같은 관측이 원본 로그와 일별 행에 함께 남으면 일별 행의 출처를 보존한다.
+            for field in ["trackingBasis", "sourceCapturedAt"] {
+                if let (true, Some(value)) = (point[field].is_null(), previous.get(field)) {
+                    point[field] = value.clone();
+                }
+            }
+        }
+        observations.insert(key, (index, point));
     }
-    Ok(points.into_values().map(|(_, v)| v).collect())
+    let mut ordered = observations.into_values().collect::<Vec<_>>();
+    ordered.sort_by_key(|(index, _)| *index);
+    Ok(ordered.into_iter().map(|(_, point)| point).collect())
 }

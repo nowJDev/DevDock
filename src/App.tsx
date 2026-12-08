@@ -3,7 +3,6 @@ import {useCallback,useEffect,useId,useLayoutEffect,useMemo,useRef,useState,type
 import {ArrowUpRight,ChartLine,Check,ChevronDown,ChevronRight,Clock3,Code2,Database,FolderKanban,LayoutDashboard,Loader2,MonitorDot,Plus,RefreshCw,Search,Settings2,ShieldCheck,Trash2,X} from 'lucide-react';
 import type {Api,AttendanceRun,Daemon,DaemonRefreshResult,Monitor,Project,ProjectProgress,Registry,Settings,Snapshot,History,GitRefreshRecord,ProjectGitState,RefreshLog,RefreshStageId,RefreshStageTiming} from './contracts';
 import {api as defaultApi} from './api';
-import DailyProgressChart from './components/charts/DailyProgressChart';
 import ProjectCompletion from './components/ProjectCompletion';
 import ProgressChart from './components/charts/ProgressChart';
 import DocumentSettings,{type DocumentSettingsRequest} from './knowledge/DocumentSettings';
@@ -15,7 +14,7 @@ import './styles/project-actions.css';
 import Modal from './components/Dialog';
 import ProjectOrderDialog from './components/ProjectOrderDialog';
 import {knowledgeApi as defaultKnowledge,type KnowledgeApi} from './knowledge/api';
-import type {ProgressSyncResult,ProjectProgressView,ProjectRefreshReview,RefreshBasisResult,RefreshSourceResult,RefreshSourcesResult} from './knowledge/contracts';
+import type {ProgressSyncResult,ProjectRefreshReview,RefreshBasisResult,RefreshSourceResult,RefreshSourcesResult} from './knowledge/contracts';
 import RefreshStatus,{RefreshActions,type RefreshBasisDisplayResult,type RefreshResult,type RefreshStage} from './components/RefreshStatus';
 type Page='overview'|'projects'|'monitors'|'settings';
 type DashboardProject=ProjectProgress&{completionFromLastConfirmed?:true};
@@ -25,10 +24,7 @@ const transport:Record<string,string>={healthy:'응답 정상',slow:'응답 지�
 const activity:Record<string,string>={working:'요청 처리 중',toolRunning:'도구 실행 중',approval:'승인 대기',input:'입력 대기',idle:'대기 중',failed:'실패',unknown:'현재 활동 확인 불가'};
 const taskLabels:Record<string,string>={pending:'미착수',inProgress:'진행 중',blocked:'막힘',reportedComplete:'완료 보고',verified:'검증 완료',cancelled:'취소'};
 function time(value:string|null|undefined){if(!value)return '아직 확인하지 않음';const d=new Date(value);return Number.isNaN(+d)?value:d.toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});}
-function localDate(value:string){
- const d=new Date(value);
- return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
-}
+const localDate=(value:string)=>new Intl.DateTimeFormat('en-CA').format(new Date(value));
 function capturedAt(value:string){
  if(/^\d{4}-\d{2}-\d{2}$/.test(value))return value;
  const d=new Date(value);
@@ -78,42 +74,27 @@ function mergeBasisResults(previous:RefreshBasisDisplayResult[]|undefined,curren
  return [...(previous??[]).filter(basis=>!checked.has(basis.basisId)),...displayed];
 }
 
-type HistoryRequest={projectId:string;hours:number;refreshVersion:number;attempt:number;through?:string};
+type HistoryRequest={projectId:string;hours:number;refreshVersion:number;attempt:number};
 type LoadedHistory=HistoryRequest&{state:'ready';history:History};
 type HistoryFailure=HistoryRequest&{state:'error';message:string};
-function useProjectHistory(api:Api,projectId:string|undefined,hours:number,refreshVersion:number,through?:string){
- const [results,setResults]=useState<{ready?:LoadedHistory;error?:HistoryFailure;pending?:HistoryRequest}>({});
+function useProjectHistory(api:Api,projectId:string|undefined,hours:number,refreshVersion:number){
+ const [results,setResults]=useState<{ready?:LoadedHistory;error?:HistoryFailure}>({});
  const [attempt,retry]=useState(0);
  useEffect(()=>{
   if(!projectId){setResults({});return;}
   let current=true;
-  const request={projectId,hours,refreshVersion,attempt,through};
-  setResults(old=>({ready:old.ready,pending:request}));
+  const request={projectId,hours,refreshVersion,attempt};
+  setResults(old=>({ready:old.ready}));
   void api.history(projectId,hours).then(
    history=>{if(current)setResults({ready:{...request,state:'ready',history}});},
    error=>{if(current)setResults(old=>({ready:old.ready,error:{...request,state:'error',message:errorMessage(error)}}));},
   );
   return()=>{current=false;};
- },[api,projectId,hours,attempt,refreshVersion,through]);
- const matches=(read:HistoryRequest|undefined)=>Boolean(read&&read.projectId===projectId&&read.hours===hours&&read.refreshVersion===refreshVersion&&read.attempt===attempt&&read.through===through);
+ },[api,projectId,hours,attempt,refreshVersion]);
+ const matches=(read:HistoryRequest|undefined)=>Boolean(read&&read.projectId===projectId&&read.hours===hours&&read.refreshVersion===refreshVersion&&read.attempt===attempt);
  const displayed=results.ready?.projectId===projectId?results.ready:undefined;
  const error=matches(results.error)?results.error:undefined;
- const loading=Boolean(projectId&&!error&&(matches(results.pending)||!matches(displayed)));
- return {displayed,error,loading,result:error??(displayed?.hours===hours?displayed:null),retry:()=>retry(n=>n+1)};
-}
-type OverviewProgress={projectId:string}&({view:ProjectProgressView;error?:never}|{view?:never;error:string});
-function useOverviewProgress(api:KnowledgeApi,projectId:string|undefined,refreshVersion:number){
- const [result,setResult]=useState<OverviewProgress|null>(null);
- useEffect(()=>{
-  if(!projectId){setResult(null);return;}
-  let current=true;
-  void api.progress(projectId).then(
-   view=>{if(current)setResult({projectId,view});},
-   err=>{if(current)setResult(previous=>previous?.projectId===projectId&&previous.view?previous:{projectId,error:errorMessage(err)});},
-  );
-  return()=>{current=false;};
- },[api,projectId,refreshVersion]);
- return result?.projectId===projectId?result:null;
+ return {result:error??(displayed?.hours===hours?displayed:null),retry:()=>retry(n=>n+1)};
 }
 function HistoryError({message,onRetry}:{message:string;onRetry:()=>void}){
  return <div className="history-error"><p role="alert">진행 이력을 불러오지 못했습니다. {message}</p><button className="subtle-button" onClick={onRetry}>다시 조회</button></div>;
@@ -285,7 +266,6 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const manualRefresh=useRef(false);
  const daemonViewForRefresh=useRef<DaemonRefreshResult['daemonView']>(undefined);
  const goodProjects=useRef(new Map<string,{project:ProjectProgress;sourceKey:string}>());
- const [days,setDays]=useState<7|30>(7);
  const [dailyProjectId,setDailyProjectId]=useState<string>();
  const [snapshotVersion,setSnapshotVersion]=useState(0);
  const [detailFocusRequest,setDetailFocusRequest]=useState(0);
@@ -388,20 +368,11 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   setSelected(null);
   (selectedRow.current??projectSearch.current)?.focus();
  }
- const overviewProjectId=page==='overview'?dailyProjectId:undefined;
- const overviewProgress=useOverviewProgress(knowledge,overviewProjectId,chartRefresh);
- const managedChart=snapshot?.projects.find(p=>p.id===overviewProjectId)?.progressMode==='managed';
- const progressView=overviewProgress?.view;
- const hasDocumentBasis=progressView?.bases.some(basis=>basis.kind!=='legacy');
- const documentChart=progressView&&(managedChart||hasDocumentBasis)?progressView:null;
- const showObservedChart=Boolean(overviewProgress&&!managedChart&&!documentChart);
- // 날짜 축은 조회한 시점의 기간·종료일과 함께 유지합니다.
- const chartToday=useMemo(()=>localDate(snapshot?.now??new Date().toISOString()),[dailyProjectId,days,chartRefresh]);
- const dailyHistory=useProjectHistory(api,showObservedChart?overviewProjectId:undefined,days*24,chartRefresh,chartToday);
+ // 자동 화면 갱신과 별도로 날짜 축의 기준일을 유지합니다.
+ const chartToday=useMemo(()=>localDate(snapshot?.now??new Date().toISOString()),[dailyProjectId,chartRefresh]);
  const refreshChart=()=>setChartRefresh(n=>n+1);
  const chartRefreshDisabled=busy||refreshing;
  const managedDetail=page==='projects'&&selected?.progressMode==='managed';
- const detailProgress=useOverviewProgress(knowledge,managedDetail?selected?.id:undefined,chartRefresh);
  const detailHistory=useProjectHistory(api,page==='projects'&&!managedDetail?selected?.id:undefined,24,chartRefresh);
  async function perform(action:()=>Promise<unknown>,message?:string){setBusy(true);setError('');try{await action();if(message)setNotice(message);await load(true);return true;}catch(e){setError(String(e).replace(/^Error: /,''));return false;}finally{setBusy(false);}}
  async function answerAttendance(answer:boolean){
@@ -696,9 +667,6 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
  const projects=useMemo(()=>snapshot?.projects.filter(p=>!p.archived&&p.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()))??[],[snapshot,filter]);
  const activeProjects=snapshot?.projects.filter(p=>!p.archived)??[];const monitors=registry?.monitors.filter(m=>!m.archived)??[];
  const dailyProject=activeProjects.find(p=>p.id===dailyProjectId);
- const shownDays=dailyHistory.displayed?dailyHistory.displayed.hours/24:undefined;
- const dailyData=dailyHistory.displayed?.history.dailyProgress;
- const dailyPoints=useMemo(()=>dailyData?.filter(p=>p.projectId===dailyProjectId)??[],[dailyData,dailyProjectId]);
  const projectHistory=detailHistory.result?.state==='ready'?detailHistory.result.history.progress:undefined;
  const title=pages.find(p=>p.id===page)?.label??'개요';
  const progressHistory=useMemo(()=>projectHistory?.filter(p=>p.projectId===selected?.id).sort((a,b)=>Date.parse(a.at)-Date.parse(b.at))??[],[projectHistory,selected?.id]);
@@ -768,33 +736,19 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
   </section>
   <section className="panel daily-panel" id="daily-progress" aria-labelledby="daily-title">
    <div className="section-heading">
-    <div><h2 id="daily-title">프로젝트 일별 진행현황</h2><p>각 날짜의 마지막 작업 개수입니다. 새로고침할 때 갱신합니다.</p></div>
+    <div><h2 id="daily-title">프로젝트 일별 진행현황</h2><p>날짜별로 대표 작업 개수를 표시합니다.</p></div>
     {dailyProject&&<div className="daily-controls">
      <select aria-label="진행현황 프로젝트" value={dailyProjectId} onChange={e=>setDailyProjectId(e.target.value)}>
       {activeProjects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
      </select>
-     {showObservedChart&&<><select aria-label="진행현황 기간" value={days} onChange={e=>setDays(e.target.value==='30'?30:7)}><option value={7}>최근 7일</option><option value={30}>최근 30일</option></select>
-     <button type="button" className="subtle-button" aria-label="일별 차트 새로고침" disabled={chartRefreshDisabled} onClick={()=>void refreshWorkspace(dailyProject.id)}><RefreshCw size={14}/>새로고침</button></>}
+     <button type="button" className="subtle-button" aria-label="일별 차트 새로고침" disabled={chartRefreshDisabled} onClick={()=>void refreshWorkspace(dailyProject.id)}><RefreshCw size={14}/>새로고침</button>
     </div>}
    </div>
    {dailyProject?<div className="daily-panel-content">
     <h3 className="daily-selected">{dailyProject.name}</h3>
     <ProjectSource project={dailyProject} current/>
-    {documentChart?<KnowledgeHistory key={dailyProject.id+':'+(dailyProject.progressBasisId??'legacy')} api={knowledge} project={dailyProject} progress={documentChart} refreshVersion={chartRefresh} refreshing={chartRefreshDisabled} onRefresh={()=>void refreshWorkspace(dailyProject.id)}/>
-     :managedChart&&overviewProgress?.error?<HistoryError message={overviewProgress.error} onRetry={refreshChart}/>
-     :<>
-      {dailyHistory.error&&<HistoryError message={(shownDays?`최근 ${shownDays}일 표시 중 · `:'')+dailyHistory.error.message} onRetry={dailyHistory.retry}/>}
-      {shownDays&&dailyHistory.displayed?.through
-       ?<>
-        <p className="daily-request-status" role={dailyHistory.loading?'status':undefined}>
-         {dailyHistory.loading
-          ?`최근 ${shownDays}일 표시 중 · ${shownDays===days?'새로고침 중':`최근 ${days}일 불러오는 중`}`
-          :`최근 ${shownDays}일 · ${dailyHistory.displayed.through} 기준`}
-        </p>
-        <DailyProgressChart key={dailyProject.id} points={dailyPoints} days={shownDays} today={dailyHistory.displayed.through} projectName={dailyProject.name}/>
-       </>
-       :<div className="daily-chart-placeholder">{!dailyHistory.error&&<p role="status">일별 진행 기록을 불러오는 중입니다.</p>}</div>}
-     </>}
+    <KnowledgeHistory unified key={dailyProject.id+':'+(dailyProject.progressMode==='managed'?dailyProject.progressBasisId??'':'legacy')}
+     api={knowledge} project={dailyProject} refreshVersion={chartRefresh} today={chartToday}/>
    </div>:<div className="empty-project"><FolderKanban size={24}/><h3>연결된 프로젝트가 없습니다.</h3><p>프로젝트를 연결하면 일별 진행 기록을 볼 수 있습니다.</p></div>}
   </section>
  </>}
@@ -814,15 +768,11 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    <ProjectKnowledge key={selected.id} api={knowledge} project={selected} refreshVersion={snapshotVersion} checklistRequest={checklistRequest?.projectId===selected.id?checklistRequest:undefined} refreshReview={refreshReview?.projectId===selected.id?refreshReview:undefined} onRefreshApplied={()=>void onRefreshApplied(selected.id)}><div className="detail-summary"><span>전체 {selected.total}개</span><span className={selected.verified?'good-text':undefined}>검증 완료 {selected.verified}</span><span>완료 보고 {selected.reportedComplete}</span><span>진행 중 {selected.inProgress}</span><span>막힘 {selected.blocked}</span></div>
    <div className="detail-source"><ProjectSource project={selected}/></div>
    {selected.tasks.length?<ul className="task-list">{selected.tasks.map(t=><li key={t.id}><span className={'task-dot '+t.state}/><span>{t.title}</span><small>{t.verified?'검증 완료':taskLabels[t.state]??t.state}{t.verificationEvidence?.map(e=><span key={e.id}> · {e.kind} · {e.reference} · {e.success?'성공':'실패'} · {e.subjectRevision} · {e.verifiedAt}</span>)}</small></li>)}</ul>:<p className="empty-copy">연결된 상세 작업 목록이 없습니다.</p>}
-   <h3 className="detail-subheading">프로젝트 진행 추이</h3>
-   {managedDetail
-    ?detailProgress?.view
-     ?<KnowledgeHistory key={selected.id+':'+(selected.progressBasisId??'')} api={knowledge} project={selected} progress={detailProgress.view} refreshVersion={chartRefresh} refreshing={chartRefreshDisabled} onRefresh={()=>void refreshWorkspace(selected.id)}/>
-     :detailProgress?.error?<HistoryError message={detailProgress.error} onRetry={refreshChart}/>:<p role="status">진행 이력을 불러오는 중입니다.</p>
-    :detailHistory.result?.state==='error'?<HistoryError message={detailHistory.result.message} onRetry={detailHistory.retry}/>
+   {!managedDetail&&<><h3 className="detail-subheading">프로젝트 진행 추이</h3>
+   {detailHistory.result?.state==='error'?<HistoryError message={detailHistory.result.message} onRetry={detailHistory.retry}/>
     :!detailHistory.result?<p className="empty-copy" role="status">진행 이력을 불러오는 중입니다.</p>
     :latestProgress?<><div className="detail-summary"><span>전체 작업 {latestProgress.total}</span><span>검증 완료 {latestProgress.verified}</span><span>완료 보고 {latestProgress.reportedComplete}</span><span>진행 중 {latestProgress.inProgress??'미기록'}</span></div><ProgressChart points={progressHistory}/>{progressHistory.some((p,i)=>i>0&&p.total!==progressHistory[i-1].total)&&<p className="empty-copy">전체 작업 수 변경: {progressHistory.filter((p,i)=>i>0&&p.total!==progressHistory[i-1].total).map(p=>`${time(p.at)} (${p.total}개)`).join(' · ')}</p>}<p className="empty-copy">변경이 기록된 시점만 표시합니다. 수치는 비율이 아닌 작업 개수입니다.</p></>
-    :<p className="empty-copy">프로젝트 진행 이력이 아직 없습니다.</p>}
+    :<p className="empty-copy">프로젝트 진행 이력이 아직 없습니다.</p>}</>}
    <h3 className="detail-subheading">현재 Codex 계획</h3>{snapshot.daemons.some(d=>d.plan?.length)?snapshot.daemons.filter(d=>d.plan?.length).map(d=><div key={d.id}><span className="small">{d.name} · 프로젝트 연결 근거를 별도로 확인하세요.</span><ul className="task-list">{d.plan.map((p,i)=><li key={i}><span className={'task-dot '+p.status}/><span>{p.step}</span><small>{taskLabels[p.status]??p.status}</small></li>)}</ul></div>):<p className="empty-copy">관측된 현재 요청의 계획이 없습니다.</p>}
   </ProjectKnowledge></section>}
  </>}

@@ -82,5 +82,7 @@ export interface SourceRefreshPreview {
 export interface SourceRefreshApplication { previousVersionId: string; currentVersionId: string; previousSha256: string; currentSha256: string; appliedAt: string }
 export interface ImportPreview { jobId: string; projectId: string; basisId?: string; basisVersion?:number|null; expectedProjectRevision: number; inputVersionIds: string[]; candidates: ImportCandidate[]; conflicts: string[]; sourceRefresh?: SourceRefreshPreview; sourceRefreshIssue?: string }
 export interface AnalysisJob { jobId: string; projectId: string; kind: 'progressAnalysis' | 'dailyReport' | 'documentPublishDraft'; requestId?:string; state: string; inputVersionIds: string[]; expectedProjectRevision: number; basisId?: string; createdAt: string }
-export interface HistoryPoint { date: string; basisVersion: number; counts: (Omit<Counts,'inProgress'> & {inProgress?:number|null}) | null; origin: 'observed' | 'reconstructed' | 'correction'; coverage: string; sourceSpans: SourceSpan[]; capturedAt: string; approvedCurrent?:boolean }
-export interface ProjectHistory { projectId: string; basisId: string; from: string; through: string; points: HistoryPoint[]; workEntries: Json[]; comparisons?: HistoryPoint[] }
+export type HistoryBoundary = 'scopeChanged' | 'scopeUnknown';
+export interface HistoryPoint { date: string; basisVersion: number; counts: (Omit<Counts,'inProgress'> & {inProgress?:number|null}) | null; origin: 'observed' | 'reconstructed' | 'correction'; coverage: string; sourceSpans: SourceSpan[]; capturedAt: string; approvedCurrent?:boolean; trackingBasis?:string|null; sourceCapturedAt?:string|null }
+export interface DailyHistoryPoint extends HistoryPoint { segmentId: string; boundary?: HistoryBoundary }
+export interface ProjectHistory { projectId: string; basisId: string; from: string; through: string; points: HistoryPoint[]; workEntries: Json[]; comparisons?: HistoryPoint[]; dailyPoints?: DailyHistoryPoint[] }

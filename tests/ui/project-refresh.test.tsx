@@ -4,7 +4,7 @@ import {expect,it,vi} from 'vitest';
 import App from '../../src/App';
 import type {Daemon,DaemonRefreshResult,ProjectGitState} from '../../src/contracts';
 import type {KnowledgeApi} from '../../src/knowledge/api';
-import type {ProgressBasis,ProjectRefreshReview} from '../../src/knowledge/contracts';
+import type {HistoryPoint,ProjectRefreshReview} from '../../src/knowledge/contracts';
 import {dashboardFixture,knowledgeFixture} from './knowledge-fixture';
 
 vi.mock('echarts/core',()=>({
@@ -343,9 +343,9 @@ it('automatically applies online documents before fetching the dashboard, refere
   requests.push('dashboard');
   return applied?updated:snapshot;
  });
- vi.mocked(api.history).mockImplementation(async monitorId=>{
+ const history=vi.fn<KnowledgeApi['history']>(async (projectId,basisId,from,through)=>{
   requests.push('history');
-  return {monitorId,points:[],progress:[],dailyProgress:[]};
+  return {projectId,basisId,from,through,points:[],dailyPoints:[],workEntries:[]};
  });
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
   if(command==='refresh_project_sources')return {sources:[
@@ -363,9 +363,9 @@ it('automatically applies online documents before fetching the dashboard, refere
   }
   throw new Error(command);
  };
- render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ render(<App api={api} knowledge={knowledgeFixture({execute,history}).api}/>);
  const overview=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
- await waitFor(()=>expect(api.history).toHaveBeenCalled());
+ await waitFor(()=>expect(history).toHaveBeenCalledExactlyOnceWith(project.id,'legacy','2026-10-20','2026-11-18'));
  requests.length=0;
  const button=screen.getByRole('button',{name:'지금 확인'});
  fireEvent.click(button);
@@ -387,16 +387,17 @@ it('automatically applies online documents before fetching the dashboard, refere
  expect(requests[0]).toBe('sync');
  expect(requests.slice(1,3)).toEqual(expect.arrayContaining(['dashboard','references']));
  expect(requests[3]).toBe('history');
+ expect(api.history).not.toHaveBeenCalled();
 });
 
 it.each(['legacy','managed'] as const)('refreshes Git and source data from the %s chart for the selected project',async mode=>{
  const api=dashboardFixture();
  const snapshot=await api.snapshot();
- const project={...snapshot.projects[0],progressMode:mode,total:3,reportedComplete:1};
+ snapshot.now=new Date(2026,10,18,9).toISOString();
+ const basisId=mode==='managed'?'official':'legacy';
+ const basisVersion=mode==='managed'?1:0;
+ const project={...snapshot.projects[0],progressMode:mode,progressBasisId:mode==='managed'?basisId:undefined,progressBasisVersion:basisVersion,total:3,reportedComplete:1};
  snapshot.projects=[project,{...project,id:'other',name:'두 번째 프로젝트'}];
- const sample=knowledgeFixture();
- const progress=await sample.api.progress(project.id);
- const basis:ProgressBasis={basisId:'official',projectId:project.id,version:1,kind:'feature',name:'공식 진행 기준',tasks:[],authoritativeSourceIds:[],sourceVersionIds:[]};
  const scan=deferred<{sources:unknown[]}>();
  const requests:unknown[][]=[];
  let complete=1;
@@ -413,18 +414,15 @@ it.each(['legacy','managed'] as const)('refreshes Git and source data from the %
  };
  const checkGit=vi.fn(async()=>({state:'ready' as const,checkedAt:snapshot.now,remote:{state:'ok' as const,checkedAt:snapshot.now,ref:'origin/main',head:'dcdb670a123456'}}));
  api.checkProjectGit=checkGit;
- vi.mocked(api.history).mockImplementation(async monitorId=>({monitorId,points:[],progress:[],dailyProgress:[{
-  date:'2026-11-18',at:snapshot.now,projectId:project.id,total:3,verified:0,reportedComplete:complete,
- }]}));
- const history=vi.fn(async(projectId:string,basisId:string,from:string,through:string)=>({projectId,basisId,from,through,workEntries:[],points:[{
-  date:through,basisVersion:1,counts:{total:3,verified:0,reportedComplete:complete,inProgress:0,blocked:0},origin:'observed' as const,coverage:'complete',capturedAt:snapshot.now,sourceSpans:[],
- }]}));
- const knowledge=knowledgeFixture({execute,history,progress:vi.fn(async()=>mode==='managed'?{...progress,mode,basis,bases:[basis]}:progress)}).api;
+ const history=vi.fn<KnowledgeApi['history']>(async(projectId,requestedBasis,from,through)=>{
+  const point:HistoryPoint={date:through,basisVersion,counts:{total:3,verified:0,reportedComplete:complete,inProgress:0,blocked:0},origin:'observed',coverage:mode==='managed'?'complete':'legacyUnknown',capturedAt:snapshot.now,sourceSpans:[]};
+  return {projectId,basisId:requestedBasis,from,through,workEntries:[],points:[point],dailyPoints:[{...point,segmentId:basisId}]};
+ });
+ const knowledge=knowledgeFixture({execute,history}).api;
  render(<App api={api} knowledge={knowledge}/>);
  const panel=within(await screen.findByRole('region',{name:'프로젝트 일별 진행현황'}));
- const button=await panel.findByRole('button',{name:mode==='managed'?'기준별 차트 새로고침':'일별 차트 새로고침'});
- const readHistory=mode==='managed'?history:api.history;
- await waitFor(()=>expect(readHistory).toHaveBeenCalledTimes(1));
+ const button=await panel.findByRole('button',{name:'일별 차트 새로고침'});
+ await waitFor(()=>expect(history).toHaveBeenCalledExactlyOnceWith(project.id,basisId,'2026-10-20','2026-11-18'));
  fireEvent.click(button);
  expect(button).toBeDisabled();
  expect(requests).toContainEqual(['refresh_project_sources',{projectId:project.id}]);
@@ -436,7 +434,9 @@ it.each(['legacy','managed'] as const)('refreshes Git and source data from the %
  expect(within(result).getByText('원격 Git 확인 · origin/main dcdb670')).toBeVisible();
  expect(within(result).queryByText('두 번째 프로젝트')).not.toBeInTheDocument();
  expect(button).toBeEnabled();
- await waitFor(()=>expect(readHistory).toHaveBeenCalledTimes(2));
+ await waitFor(()=>expect(history).toHaveBeenCalledTimes(2));
+ expect(history).toHaveBeenLastCalledWith(project.id,basisId,'2026-10-20','2026-11-18');
+ expect(api.history).not.toHaveBeenCalled();
  const comparison=within(panel.getByRole('region',{name:'선택한 날짜 진행 수치'}));
  expect(comparison.getByText('2',{selector:'dd'})).toBeVisible();
 });

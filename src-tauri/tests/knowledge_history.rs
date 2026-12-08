@@ -59,6 +59,205 @@ fn apply(e: &Engine, job: &str, cid: &str, key: &str, mode: &str) -> Value {
         .unwrap();
     e.knowledge().apply_import(json!({"jobId":job,"candidateIds":[cid],"idempotencyKey":key,"mode":mode,"expectedProjectRevision":rev})).unwrap()
 }
+
+#[test]
+fn daily_points_choose_one_record_and_split_changed_scopes() {
+    let (_dir, e, version_id) = fixture();
+    let k = e.knowledge();
+    let (job, candidate) = candidate(
+        &e,
+        &version_id,
+        "historicalSnapshot",
+        json!({"coverage":"complete","basisVersion":1,"tasks":[{"taskId":"T1","revision":1,"state":"reportedComplete"}]}),
+    );
+    k.apply_import(json!({"jobId":job,"candidateIds":[candidate],"idempotencyKey":"correct","mode":"history","expectedProjectRevision":1,"correction":true})).unwrap();
+    for (version, title) in [(2, "메뉴"), (3, "설정")] {
+        k.save_progress_basis(
+            json!({"basisId":"dev","version":version,"projectId":"p","name":"개발","kind":"development",
+                "tasks":[{"taskId":"T1","title":title,"revision":1,"state":"pending"}]}),
+            version,
+        ).unwrap();
+    }
+
+    let db = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
+    db.execute("UPDATE project_progress_points SET payload=json_remove(payload,'$.scopeFingerprint') WHERE origin='correction'",[]).unwrap();
+    for (date, version, origin, hour, verified) in [
+        ("2026-01-10", 1, "observed", "10", 0),
+        ("2026-01-11", 1, "observed", "10", 0),
+        ("2026-01-11", 2, "observed", "11", 1),
+        ("2026-01-12", 2, "observed", "11", 1),
+        ("2026-01-13", 2, "observed", "10", 0),
+        ("2026-01-14", 2, "observed", "11", 0),
+        ("2026-01-14", 3, "observed", "10", 1),
+    ] {
+        let point = json!({"date":date,"basisVersion":version,"counts":{"total":1,"verified":verified,
+            "reportedComplete":0,"inProgress":0,"blocked":0},"origin":origin,"coverage":"complete",
+            "sourceSpans":[],"capturedAt":format!("{date}T{hour}:00:00Z")});
+        db.execute(
+            "INSERT INTO project_progress_points VALUES(?1,'p','dev',?2,?3,1,?4,0,?5,NULL,?6)",
+            rusqlite::params![
+                format!("{date}-{version}"),
+                version,
+                date,
+                verified,
+                origin,
+                point.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO import_batches VALUES('undone','p','undone',0,'{}')",
+        [],
+    )
+    .unwrap();
+    for (date, coverage, verified, batch) in [
+        ("2026-01-10", "complete", 1, Some("undone")),
+        ("2026-01-11", "partial", 1, None),
+        ("2026-01-12", "complete", 2, None),
+    ] {
+        let point = json!({"date":date,"basisVersion":3,"counts":{"total":1,"verified":verified,
+            "reportedComplete":0,"inProgress":0,"blocked":0},"origin":"observed","coverage":coverage,
+            "capturedAt":format!("{date}T12:00:00Z")});
+        db.execute(
+            "INSERT INTO project_progress_points VALUES(?1,'p','dev',3,?2,1,?3,0,'observed',?4,?5)",
+            rusqlite::params![
+                format!("invalid-{date}"),
+                date,
+                verified,
+                batch,
+                point.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    let history = k
+        .get_project_history("p", "dev", "2026-01-01", "2026-01-31")
+        .unwrap();
+    let points = history["dailyPoints"].as_array().unwrap();
+    assert_eq!(history["points"].as_array().unwrap().len(), 10);
+    assert_eq!(points.len(), 5);
+    assert_eq!(points[0]["basisVersion"], 1);
+    assert_eq!(points[1]["basisVersion"], 2);
+    assert_eq!(points[2]["basisVersion"], 2);
+    assert_eq!(points[3]["origin"], "correction");
+    assert_eq!(points[4]["basisVersion"], 3);
+    assert_eq!(points[0]["segmentId"], points[3]["segmentId"]);
+    assert_ne!(points[3]["segmentId"], points[4]["segmentId"]);
+    assert_eq!(points[4]["boundary"], "scopeChanged");
+}
+
+#[test]
+fn legacy_daily_points_preserve_provenance_and_split_tracking_basis_and_total() {
+    let (_dir, e, _version) = fixture();
+    let db = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
+    for (date, total, tracking_basis) in [
+        ("2026-01-10", 8, "tasks"),
+        ("2026-01-11", 8, "tasks"),
+        ("2026-01-12", 8, "checklist"),
+        ("2026-01-13", 9, "checklist"),
+    ] {
+        let source_capture = format!("{date}T09:00:00+09:00");
+        db.execute("INSERT INTO daily_progress(project_id,date,at,total,verified,reported,tracking_basis,source_captured_at)
+            VALUES('p',?1,?1 || 'T10:00:00+09:00',?2,0,1,?3,?4)",
+            rusqlite::params![date,total,tracking_basis,source_capture]).unwrap();
+    }
+    db.execute(
+        "INSERT INTO progress(project_id,collected_date,at,total,verified,reported)
+        VALUES('p','2026-01-10','2026-01-10T10:00:00+09:00',8,0,1),
+              ('p','2026-01-10','2026-01-10T08:00:00+09:00',8,0,0),
+              ('p','2026-01-10','2026-01-10T07:00:00+09:00',8,0,9)",
+        [],
+    )
+    .unwrap();
+
+    let history = e
+        .knowledge()
+        .get_project_history("p", "legacy", "2026-01-01", "2026-01-31")
+        .unwrap();
+    let points = history["dailyPoints"].as_array().unwrap();
+    let same_day = history["comparisons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|point| point["date"] == "2026-01-10")
+        .collect::<Vec<_>>();
+    assert_eq!(same_day.len(), 2);
+    assert_eq!(same_day[0]["counts"]["reportedComplete"], 0);
+    assert_eq!(same_day[1]["trackingBasis"], "tasks");
+    assert_eq!(history["points"][0]["counts"]["reportedComplete"], 1);
+    assert_eq!(points[0]["trackingBasis"], "tasks");
+    assert_eq!(points[0]["sourceCapturedAt"], "2026-01-10T09:00:00+09:00");
+    assert_eq!(points[0]["segmentId"], points[1]["segmentId"]);
+    assert_ne!(points[1]["segmentId"], points[2]["segmentId"]);
+    assert_eq!(points[2]["boundary"], "scopeChanged");
+    assert_ne!(points[2]["segmentId"], points[3]["segmentId"]);
+    assert_eq!(points[3]["boundary"], "scopeChanged");
+}
+
+#[test]
+fn daily_points_mark_old_scope_unverified_after_a_structural_edit() {
+    let (_dir, e, _version) = fixture();
+    let k = e.knowledge();
+    k.update_progress_task(
+        "p",
+        "dev",
+        1,
+        "T1",
+        json!({"title":"설정","expectedTaskRevision":1}),
+        1,
+    )
+    .unwrap();
+    k.save_progress_basis(
+        json!({"basisId":"dev","version":2,"projectId":"p","name":"개발","kind":"development",
+        "tasks":[{"taskId":"T1","title":"메뉴","revision":1,"state":"pending"}]}),
+        2,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
+    for (date, version) in [("2026-01-12", 1), ("2026-01-13", 2)] {
+        let point = json!({"date":date,"basisVersion":version,"counts":{"total":1,"verified":0,
+            "reportedComplete":0,"inProgress":0,"blocked":0},"origin":"observed","coverage":"complete",
+            "capturedAt":format!("{date}T10:00:00Z")});
+        db.execute("INSERT INTO project_progress_points VALUES(?1,'p','dev',?2,?1,1,0,0,'observed',NULL,?3)",
+            rusqlite::params![date,version,point.to_string()]).unwrap();
+    }
+    let history = k
+        .get_project_history("p", "dev", "2026-01-01", "2026-01-31")
+        .unwrap();
+    assert_ne!(
+        history["dailyPoints"][0]["segmentId"],
+        history["dailyPoints"][1]["segmentId"]
+    );
+    assert_eq!(history["dailyPoints"][1]["boundary"], "scopeUnknown");
+}
+#[test]
+fn daily_points_split_when_a_leaf_moves_with_its_parent() {
+    let (_dir, e, _version) = fixture();
+    let k = e.knowledge();
+    for (version, root) in [(2, "A"), (3, "X")] {
+        k.save_progress_basis(json!({"basisId":"dev","version":version,"projectId":"p","name":"개발","kind":"development",
+            "tasks":[
+                {"taskId":root,"title":"그룹","revision":1,"state":"pending"},
+                {"taskId":"B","title":"메뉴 그룹","parentId":root,"revision":1,"state":"pending"},
+                {"taskId":"T1","title":"메뉴","parentId":"B","revision":1,"state":"pending"}
+            ]}), version - 1).unwrap();
+    }
+    let db = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
+    for (date, version) in [("2026-01-12", 2), ("2026-01-13", 3)] {
+        let point = json!({"date":date,"basisVersion":version,"counts":{"total":1,"verified":0,
+            "reportedComplete":0,"inProgress":0,"blocked":0},"origin":"observed","coverage":"complete",
+            "capturedAt":format!("{date}T10:00:00Z")});
+        db.execute("INSERT INTO project_progress_points VALUES(?1,'p','dev',?2,?1,1,0,0,'observed',NULL,?3)",
+            rusqlite::params![date,version,point.to_string()]).unwrap();
+    }
+    let history = k
+        .get_project_history("p", "dev", "2026-01-01", "2026-01-31")
+        .unwrap();
+    assert_eq!(history["dailyPoints"][1]["boundary"], "scopeChanged");
+}
+
 #[test]
 fn historical_import_does_not_change_current_task_and_date_is_not_shifted() {
     let (_d, e, v) = fixture();
@@ -196,6 +395,7 @@ fn complete_snapshot_survives_retention_and_observed_is_default() {
         .get_project_history("p", "dev", "2026-01-01", "2026-01-31")
         .unwrap();
     assert_eq!(h["points"][0]["origin"], "reconstructed");
+    assert!(h["points"][0]["scopeFingerprint"].as_str().is_some());
     let db = rusqlite::Connection::open(e.data_dir().join("devdock.sqlite3")).unwrap();
     let point = json!({"date":"2026-01-13","basisVersion":1,"counts":{"total":1,"verified":0,"reportedComplete":0,"inProgress":1,"blocked":0},"origin":"observed","coverage":"complete","sourceSpans":[],"capturedAt":"2026-01-13T10:00:00Z"});
     db.execute("INSERT INTO project_progress_points VALUES('observed','p','dev',1,'2026-01-13',1,0,0,'observed',NULL,?1)",[point.to_string()]).unwrap();

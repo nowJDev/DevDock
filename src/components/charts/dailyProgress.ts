@@ -8,9 +8,29 @@ export function progressOriginName(point:Pick<DailyProgressPoint,'origin'|'appro
   return '문서 복원';
 }
 
+export function progressVersionName(point: DailyProgressPoint): string {
+  return point.basisVersion ? 'v' + point.basisVersion : '기준 미기록';
+}
+
 export interface DailyProgressRow {
   date: string;
   point: DailyProgressPoint | null;
+}
+
+export function dailyProgressBoundaries(rows: DailyProgressRow[] | null): Map<string, string> {
+  const boundaries = new Map<string, string>();
+  let previousTotal: number | undefined;
+  for (const {date, point} of rows ?? []) {
+    if (!point) continue;
+    if (point.boundary === 'scopeChanged') {
+      const totals = previousTotal === undefined ? `${point.total}개` : `${previousTotal}개 → ${point.total}개`;
+      boundaries.set(date, '집계 범위 변경 · 전체 ' + totals);
+    } else if (point.boundary === 'scopeUnknown') {
+      boundaries.set(date, `이전 집계 범위 확인 불가 · 전체 ${point.total}개`);
+    }
+    previousTotal = point.total;
+  }
+  return boundaries;
 }
 
 export function dailyProgressRows(

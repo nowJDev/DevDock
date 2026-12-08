@@ -151,13 +151,19 @@ pub(super) fn verified(task: &Value) -> bool {
                 .is_some_and(|evidence| !evidence.is_empty())))
 }
 
-pub fn counts(basis: &Value) -> Value {
-    let tasks = basis["tasks"].as_array().cloned().unwrap_or_default();
-    let active: Vec<_> = tasks.iter().filter(|t| t["state"] != "cancelled").collect();
-    let leaves: Vec<_> = active
+pub(super) fn counted_leaves(basis: &Value) -> Vec<&Value> {
+    let Some(tasks) = basis["tasks"].as_array() else {
+        return Vec::new();
+    };
+    tasks
         .iter()
+        .filter(|t| t["state"] != "cancelled")
         .filter(|t| !tasks.iter().any(|child| child["parentId"] == t["taskId"]))
-        .collect();
+        .collect()
+}
+
+pub fn counts(basis: &Value) -> Value {
+    let leaves = counted_leaves(basis);
     json!({"total":leaves.len(),"verified":leaves.iter().filter(|t|verified(t)).count(),"reportedComplete":leaves.iter().filter(|t|t["state"]=="reportedComplete"&&!verified(t)).count(),"inProgress":leaves.iter().filter(|t|t["state"]=="inProgress").count(),"blocked":leaves.iter().filter(|t|t["state"]=="blocked").count()})
 }
 impl KnowledgeService {
@@ -685,7 +691,7 @@ impl KnowledgeService {
                     point_id.push(':');
                     point_id.push_str(batch);
                 }
-                let point = json!({"date":date,"basisVersion":b["version"],"counts":count,"origin":"observed","coverage":"complete","sourceSpans":spans,"capturedAt":at});
+                let point = json!({"date":date,"basisVersion":b["version"],"counts":count,"origin":"observed","coverage":"complete","sourceSpans":spans,"capturedAt":at,"scopeFingerprint":super::daily_history::fingerprint(&b)});
                 tx.execute("INSERT INTO project_progress_points VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'observed',?9,?10) ON CONFLICT(point_id) DO UPDATE SET total=excluded.total,verified=excluded.verified,reported=excluded.reported,payload=excluded.payload WHERE julianday(json_extract(excluded.payload,'$.capturedAt'))>julianday(json_extract(project_progress_points.payload,'$.capturedAt'))",params![point_id,id,b["basisId"].as_str(),b["version"].as_i64(),date,count["total"].as_i64(),count["verified"].as_i64(),count["reportedComplete"].as_i64(),batch,point.to_string()]).map_err(err)?;
                 tx.commit().map_err(err)?;
                 written += 1;

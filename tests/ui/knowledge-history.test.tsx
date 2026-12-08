@@ -69,3 +69,30 @@ it('opens the last 30 days for the default official progress basis',async()=>{
  await userEvent.setup().click(await screen.findByText('일별 데이터 표'));
  expect(screen.getByRole('button',{name:'2026-01-01 근거 보기'})).toBeVisible();
 });
+it('uses the current project basis and opens the exact representative and the same-day comparison',async()=>{
+ const earlier={...point('2026-01-01','observed',1),segmentId:'s1'};
+ const alternate=point('2026-01-02','correction',1);
+ const representative={...point('2026-01-02','observed',2),counts:{total:9,verified:2,reportedComplete:5,inProgress:1,blocked:0},
+  segmentId:'s2',boundary:'scopeChanged' as const,sourceSpans:[{versionId:'v2',sha256:'hash2',locator:{lines:{start:7,end:9}}}]};
+ const f=knowledgeFixture({history:vi.fn(async(_p,basisId,from,through)=>({
+  ...history([earlier,alternate,representative]),basisId,from,through,dailyPoints:[earlier,representative],comparisons:[earlier,alternate,representative],
+ })),read:vi.fn(async versionId=>({versionId,sha256:'hash2',start:7,totalLines:9,text:versionId+' 원문'}))});
+ chart.init.mockReturnValue(chart);
+ const user=userEvent.setup();
+ render(<KnowledgeHistory unified api={f.api} project={{...project,progressMode:'managed',progressBasisId:'official',progressBasisVersion:2}} refreshVersion={0} today="2026-01-03"/>);
+ await user.click(await screen.findByText('일별 데이터 표'));
+ expect(f.api.history).toHaveBeenCalledExactlyOnceWith('p','official','2025-12-05','2026-01-03');
+ expect(screen.queryByLabelText('차트 진행 기준')).toBeNull();
+ expect(screen.queryByLabelText('차트 기준 버전')).toBeNull();
+ expect(screen.getByRole('button',{name:'2026-01-01 근거 보기'})).toBeVisible();
+ await user.click(screen.getByRole('button',{name:'2026-01-02 근거 보기'}));
+ const dialog=screen.getByRole('dialog');
+ expect(dialog).toHaveTextContent('기준 v2');
+ expect(dialog).toHaveTextContent('전체 9');
+ await user.click(within(dialog).getByRole('button',{name:'원문 근거 보기'}));
+ expect(await within(dialog).findByText('v2 원문')).toBeVisible();
+ expect(f.api.read).toHaveBeenCalledWith('v2',7,200);
+ await user.click(within(dialog).getByRole('button',{name:/기준 v1/}));
+ expect(dialog).toHaveTextContent('전체 8');
+ expect(within(dialog).queryByText('v2 원문')).toBeNull();
+});

@@ -5,6 +5,7 @@ import Dialog from '../components/Dialog';
 import type {KnowledgeApi} from './api';
 import type {AnalysisJob,Counts,DocumentVersion,ImportPreview,Json,ProgressBasis,ProjectHistory,ProjectProgressView,ProjectRefreshReview,SourceRefreshApplication,SourceSpan} from './contracts';
 import ImportReview from './ImportReview';
+import KnowledgeHistory from './KnowledgeHistory';
 import {basisCounts,taskStateLabels as labels} from './progressCounts';
 const tabs=[['overview','개요'],['checklist','체크리스트'],['work','작업 이력'],['documents','핸드오버·문서'],['import','가져오기']];
 const kinds:Record<string,string>={summary:'요약 항목',development:'개발 Task',feature:'기능 항목',acceptance:'최종 검증',legacy:'이전 집계 (기준 미기록)'};
@@ -21,6 +22,8 @@ type BasisEdit={basisId:string;version:number;name:string;kind:ProgressBasis['ki
 export default function ProjectKnowledge({api,project,refreshVersion,children,checklistRequest,refreshReview,onRefreshApplied}:{api:KnowledgeApi;project:ProjectProgress;refreshVersion:number;children?:ReactNode;checklistRequest?:{projectId:string};refreshReview?:ProjectRefreshReview&{requestId?:number};onRefreshApplied?:()=>void}){
  const [tab,setTab]=useState('overview'),[activated,setActivated]=useState(false),[selectedBasis,setSelectedBasis]=useState<string>(),[docs,setDocs]=useState<DocumentVersion[]>([]),[page,setPage]=useState(0),[hasMore,setHasMore]=useState(false),[unlinked,setUnlinked]=useState<DocumentVersion[]|null>(null),[selection,setSelection]=useState<string[]>([]),[jobs,setJobs]=useState<AnalysisJob[]>([]),[preview,setPreview]=useState<ImportPreview|null>(null),[reader,setReader]=useState<Reader|null>(null),[editing,setEditing]=useState<BasisEdit|null>(null),[cutover,setCutover]=useState<{basisId:string;revision:number}|null>(null),[error,setError]=useState(''),[loadError,setLoadError]=useState(''),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false),[reload,setReload]=useState(0),[from,setFrom]=useState(()=>before(today(),29)),[through,setThrough]=useState(today),[history,setHistory]=useState<ProjectHistory|null>(null),[batches,setBatches]=useState<ImportBatchSummary[]>([]),[legacyPreview,setLegacyPreview]=useState<{previewHash:string;expectedProjectRevision:number;points:unknown[]}|null>(null);
  const [viewResult,setViewResult]=useState<{view:ProjectProgressView;basisId?:string}>();
+ const [showBasisChart,setShowBasisChart]=useState(false);
+ const [historyRefresh,setHistoryRefresh]=useState(0);
  const view=viewResult?.view??null;
  const [analysisVersion,setAnalysisVersion]=useState<number>();
  const [reviewOpen,setReviewOpen]=useState(false);
@@ -275,6 +278,11 @@ export default function ProjectKnowledge({api,project,refreshVersion,children,ch
      onReadSource={openEvidence} onPreviewUpdated={next=>setPreview(old=>old?.jobId===next.jobId?next:old)} recheckSources={Boolean(reviewDocuments)} onApplied={()=>{setReload(n=>n+1);onRefreshApplied?.();}}/>}
    </div>}
    {tab==='work'&&<div className="knowledge-content"><div className="knowledge-toolbar"><h3>일자별 업무와 근거</h3><div className="knowledge-actions"><label>시작일 <input aria-label="작업 이력 시작일" type="date" value={from} onChange={e=>setFrom(e.target.value)}/></label><label>종료일 <input aria-label="작업 이력 종료일" type="date" value={through} onChange={e=>setThrough(e.target.value)}/></label><button type="button" className="subtle-button" onClick={()=>setReload(n=>n+1)}>이력 조회</button></div></div>{history?.workEntries.map((entry,i)=>{const e=entry as Record<string,Json>;const change=e.proposedChanges as Record<string,Json>;return <article className="document-source-row" key={i}><strong>{String(e.workDate??'날짜 확인 필요')}</strong><p>{String(change?.text??'업무 기록')}</p><small>문서 작성일 {String(e.authoredDate??'미기록')}</small></article>;})}{history&&!history.workEntries.length&&<p className="small">선택한 기간에 승인한 업무 기록이 없습니다.</p>}
+    {view&&<details className="source-path" open={showBasisChart} onToggle={e=>setShowBasisChart(e.currentTarget.open)}>
+     <summary>기준별 진행 차트</summary>
+     {showBasisChart&&<KnowledgeHistory key={view.basis?.basisId??'legacy'} api={api} project={project} progress={view}
+      refreshVersion={refreshVersion+reload+historyRefresh} onRefresh={()=>setHistoryRefresh(n=>n+1)}/>}
+    </details>}
     <h3 className="detail-subheading">반영 내역</h3>
     {batches.map(b=>{
      const binding=b.sourceBinding;
