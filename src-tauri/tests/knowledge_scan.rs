@@ -693,6 +693,34 @@ fn expanded_ledgers_share_the_existing_per_source_scan_budget() {
 }
 
 #[test]
+fn official_ledger_refresh_admits_new_version_after_previous_cache_limit() {
+    let (_dir, engine, root) = fixture_with_location("local");
+    let knowledge = engine.knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf());
+    knowledge.upsert_document_source(json!({
+        "sourceId":"s","scope":"project","projectId":"p","location":"local",
+        "root":root,"roles":["checklist"],"enabled":true,"include":["delivery-tasks.json"]
+    }), 1).unwrap();
+    let path = Path::new(&root).join("delivery-tasks.json");
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    let previous = knowledge.list_project_documents("p", 0).unwrap();
+    let previous_id = previous["documents"][0]["versionId"].as_str().unwrap();
+    let filler = engine.data_dir().join("document-cache").join("quota-fixture");
+    fs::File::create(&filler).unwrap().set_len((256 * MIB - 2) as u64).unwrap();
+    write_ledger(&path, 2 * MIB + 1);
+
+    let refresh = knowledge.refresh_project_sources(Some("p")).unwrap();
+    assert_eq!(refresh["sources"][0]["state"], "online", "{refresh}");
+    let versions = knowledge.list_project_documents("p", 0).unwrap();
+    let documents = versions["documents"].as_array().unwrap();
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0]["sha256"], scanner::sha256(&fs::read(&path).unwrap()));
+    assert_eq!(knowledge.read_document_version(previous_id, 1, 1).unwrap()["text"], "{}");
+    assert_eq!(fs::metadata(filler).unwrap().len(), (256 * MIB - 2) as u64);
+}
+
+#[test]
 fn expanded_ledger_respects_the_cache_quota_and_keeps_previous_evidence() {
     let (_dir, engine, root) = fixture_with_location("local");
     let knowledge = engine.knowledge();
@@ -704,7 +732,7 @@ fn expanded_ledger_respects_the_cache_quota_and_keeps_previous_evidence() {
     fs::write(&path, "{}").unwrap();
     assert_eq!(scan(&engine)["sources"][0]["state"], "online");
     let filler = engine.data_dir().join("document-cache").join("quota-fixture");
-    fs::File::create(filler).unwrap().set_len((256 * MIB - 2) as u64).unwrap();
+    fs::File::create(filler).unwrap().set_len((512 * MIB - 2) as u64).unwrap();
     write_ledger(&path, 2 * MIB + 1);
     let result = engine.knowledge()
         .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf())
@@ -712,9 +740,9 @@ fn expanded_ledger_respects_the_cache_quota_and_keeps_previous_evidence() {
     assert_eq!(result["sources"][0]["state"], "error");
     assert!(result["sources"][0]["detail"].as_str().unwrap().contains("document_cache_quota"));
     assert_eq!(result["sources"][0]["cacheQuota"], json!({
-        "usedBytes":256 * MIB,
+        "usedBytes":512 * MIB,
         "requiredAdditionalBytes":2 * MIB + 1,
-        "limitBytes":256 * MIB,
+        "limitBytes":512 * MIB,
         "reclaimedBytes":0
     }));
     let docs = knowledge.list_project_documents("p", 0).unwrap();
@@ -729,7 +757,7 @@ fn cache_quota_checks_the_entire_batch_before_publishing_any_blobs() {
     fs::create_dir(&cache).unwrap();
     fs::File::create(cache.join("quota-fixture"))
         .unwrap()
-        .set_len(256 * MIB as u64 - 5)
+        .set_len(512 * MIB as u64 - 5)
         .unwrap();
     let stage = dir.path().join("stage");
     fs::create_dir(&stage).unwrap();
@@ -758,7 +786,7 @@ fn cache_reclaims_a_fresh_orphan_to_admit_new_content() {
     let cache = engine.data_dir().join("document-cache");
     let retained = cache.join(scanner::sha256(b"keep"));
     let orphan = cache.join(scanner::sha256(b"orphan"));
-    fs::File::create(&orphan).unwrap().set_len(256 * MIB as u64 - 4).unwrap();
+    fs::File::create(&orphan).unwrap().set_len(512 * MIB as u64 - 4).unwrap();
     fs::write(Path::new(&root).join("new.md"), "new content").unwrap();
     assert_eq!(scan(&engine)["sources"][0]["state"], "online");
     assert!(retained.is_file());
@@ -776,7 +804,7 @@ fn cache_counts_a_new_hash_once_even_when_two_documents_use_it() {
     fs::create_dir(&cache).unwrap();
     fs::File::create(cache.join("quota-fixture"))
         .unwrap()
-        .set_len(256 * MIB as u64 - 4)
+        .set_len(512 * MIB as u64 - 4)
         .unwrap();
     assert_eq!(scan(&engine)["sources"][0]["state"], "online");
     assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
