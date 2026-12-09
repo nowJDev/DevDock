@@ -16,6 +16,8 @@ static LOG_WRITE: Mutex<()> = Mutex::new(());
 #[serde(rename_all = "camelCase")]
 pub struct RefreshLog {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_ids: Option<Vec<String>>,
@@ -23,6 +25,8 @@ pub struct RefreshLog {
     pub basis_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_ready_ms: Option<u64>,
     pub entries: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<RefreshStageTiming>,
@@ -42,12 +46,23 @@ pub struct RefreshStageTiming {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshDocumentTiming {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     pub location: String,
     pub lock_wait_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub official_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub discovery_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_timings: Vec<RefreshDocumentSourceTiming>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshDocumentSourceTiming {
+    pub source_id: String,
+    pub elapsed_ms: u64,
 }
 
 #[derive(Serialize)]

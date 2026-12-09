@@ -45,16 +45,20 @@ export interface RefreshSourceResult {
   problems?: RefreshSourceProblem[];
   problemCount?: number;
   problemCounts?: Record<string,number>;
+  cacheQuota?: {usedBytes:number;requiredAdditionalBytes:number;limitBytes:number;reclaimedBytes:number};
   historyError?: string | null;
 }
 export interface RefreshDocumentTiming {
+  phase?: 'official' | 'references';
   location: DocumentSource['location'];
   lockWaitMs: number;
   officialMs?: number;
   discoveryMs?: number;
+  sourceTimings?: {sourceId:string;elapsedMs:number}[];
 }
 export interface RefreshSourcesResult {
   sources: RefreshSourceResult[];
+  runId?: string;
   observationId?: string;
   historyError?: string | null;
   documentTimings?: RefreshDocumentTiming[];

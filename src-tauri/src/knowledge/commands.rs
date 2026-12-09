@@ -130,9 +130,19 @@ enum Command {
         official_only: bool,
         basis_id: Option<String>,
     },
+    BeginProjectRefresh {
+        project_id: Option<String>,
+        source_ids: Option<Vec<String>>,
+        basis_id: Option<String>,
+    },
+    FinishProjectRefreshReferences {
+        run_id: Option<String>,
+        source_ids: Option<Vec<String>>,
+    },
     ProjectRefreshChanges {
         #[serde(default)]
         project_ids: Vec<String>,
+        observation_id: Option<String>,
     },
     SyncProjectProgress {
         project_id: Option<String>,
@@ -408,8 +418,14 @@ impl KnowledgeService {
                 official_only,
                 basis_id.as_deref(),
             ),
-            Command::ProjectRefreshChanges { project_ids } => {
-                self.project_refresh_changes(&project_ids)
+            Command::BeginProjectRefresh { project_id, source_ids, basis_id } => {
+                self.begin_project_refresh(project_id.as_deref(), source_ids.as_deref(), basis_id.as_deref())
+            }
+            Command::FinishProjectRefreshReferences { run_id, source_ids } => {
+                self.finish_project_refresh_references(run_id.as_deref(), source_ids.as_deref())
+            }
+            Command::ProjectRefreshChanges { project_ids, observation_id } => {
+                self.project_refresh_changes_observed(&project_ids, observation_id.as_deref())
             }
             Command::SyncProjectProgress {
                 project_id,

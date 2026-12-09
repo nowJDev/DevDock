@@ -258,7 +258,8 @@ describe('DevDock dashboard',()=>{
   const overlapping:HistoryPoint={...restored,date:observed.date,counts:{...counts,total:999},capturedAt:observed.capturedAt};
   const knowledge=knowledgeFixture({
    execute:async<T,>(command:string)=>{
-    if(command==='refresh_project_sources')return {sources:[]} as T;
+    if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+    if(command==='finish_project_refresh_references')return {sources:[]} as T;
     if(command==='project_refresh_changes')return {projects:[]} as T;
     throw new Error(command);
    },

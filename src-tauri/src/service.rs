@@ -11,6 +11,7 @@ use std::{
     hash::{Hash, Hasher},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -39,6 +40,7 @@ fn read_material(path: &Path) -> std::io::Result<(String, Option<DateTime<Utc>>)
 #[derive(Clone)]
 pub struct Engine {
     data_dir: PathBuf,
+    pub(crate) project_refresh: Arc<crate::knowledge::refresh_run::ProjectRefreshState>,
 }
 impl Engine {
     pub fn open(data_dir: PathBuf) -> R<Self> {
@@ -49,7 +51,7 @@ impl Engine {
     }
     fn initialize(data_dir: PathBuf, recover: bool) -> R<Self> {
         fs::create_dir_all(&data_dir).map_err(err)?;
-        let e = Self { data_dir };
+        let e = Self { data_dir, project_refresh: Arc::default() };
         let mut c = e.db()?;
         let schema = c
             .transaction_with_behavior(TransactionBehavior::Immediate)

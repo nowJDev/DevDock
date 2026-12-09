@@ -60,6 +60,35 @@ fn records_successful_refresh_stage_and_document_timings() {
 }
 
 #[test]
+fn preserves_screen_ready_time_and_both_scan_phases_in_one_run() {
+    let data = tempfile::tempdir().unwrap();
+    let expected = json!({
+        "runId": "manual-1",
+        "projectId": "p",
+        "observationId": "official-1",
+        "screenReadyMs": 950,
+        "entries": [],
+        "stages": [
+            {"id": "screen", "status": "completed", "elapsedMs": 80},
+            {"id": "references", "status": "completed", "elapsedMs": 31000}
+        ],
+        "documentTimings": [
+            {"phase": "official", "location": "local", "lockWaitMs": 0, "officialMs": 650},
+            {"phase": "references", "location": "local", "lockWaitMs": 12, "discoveryMs": 30900,
+             "sourceTimings": [{"sourceId": "common", "elapsedMs": 30800}]}
+        ]
+    });
+    append(data.path(), serde_json::from_value(expected.clone()).unwrap()).unwrap();
+
+    let log = fs::read_to_string(data.path().join("logs/refresh.log")).unwrap();
+    let mut lines = log.lines();
+    let mut record: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(lines.next().is_none());
+    assert!(record.as_object_mut().unwrap().remove("at").is_some());
+    assert_eq!(record, expected);
+}
+
+#[test]
 fn rotates_to_one_previous_file_when_the_current_log_reaches_its_size_limit() {
     let data = tempfile::tempdir().unwrap();
     let dir = data.path().join("logs");

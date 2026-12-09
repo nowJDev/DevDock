@@ -711,9 +711,99 @@ fn expanded_ledger_respects_the_cache_quota_and_keeps_previous_evidence() {
         .refresh_project_sources(Some("p")).unwrap();
     assert_eq!(result["sources"][0]["state"], "error");
     assert!(result["sources"][0]["detail"].as_str().unwrap().contains("document_cache_quota"));
+    assert_eq!(result["sources"][0]["cacheQuota"], json!({
+        "usedBytes":256 * MIB,
+        "requiredAdditionalBytes":2 * MIB + 1,
+        "limitBytes":256 * MIB,
+        "reclaimedBytes":0
+    }));
     let docs = knowledge.list_project_documents("p", 0).unwrap();
     let version = docs["documents"][0]["versionId"].as_str().unwrap();
     assert_eq!(knowledge.read_document_version(version, 1, 1).unwrap()["text"], "{}");
+}
+
+#[test]
+fn cache_quota_checks_the_entire_batch_before_publishing_any_blobs() {
+    let (dir, engine, _) = fixture();
+    let cache = engine.data_dir().join("document-cache");
+    fs::create_dir(&cache).unwrap();
+    fs::File::create(cache.join("quota-fixture"))
+        .unwrap()
+        .set_len(256 * MIB as u64 - 5)
+        .unwrap();
+    let stage = dir.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let files: Vec<_> = [("a.md", "abcd"), ("b.md", "unique")].into_iter().map(|(path, body)| {
+        let hash = scanner::sha256(body.as_bytes());
+        fs::write(stage.join(&hash), body).unwrap();
+        json!({"path":path,"sha256":hash,"bytes":body.len()})
+    }).collect();
+    let result = json!({"revision":1,"sources":[{
+        "sourceId":"s","state":"online","checkedAt":"2026-12-09T00:00:00Z","files":files
+    }]});
+    for _ in 0..2 {
+        assert!(engine.knowledge().ingest_scan_result(result.clone(), &stage)
+            .unwrap_err().contains("document_cache_quota"));
+        assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    }
+    assert_eq!(engine.knowledge().list_project_documents("p", 0).unwrap()["documents"], json!([]));
+}
+
+#[test]
+fn cache_reclaims_a_fresh_orphan_to_admit_new_content() {
+    let (_dir, engine, root) = fixture();
+    let path = Path::new(&root).join("retained.md");
+    fs::write(&path, "keep").unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    let cache = engine.data_dir().join("document-cache");
+    let retained = cache.join(scanner::sha256(b"keep"));
+    let orphan = cache.join(scanner::sha256(b"orphan"));
+    fs::File::create(&orphan).unwrap().set_len(256 * MIB as u64 - 4).unwrap();
+    fs::write(Path::new(&root).join("new.md"), "new content").unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    assert!(retained.is_file());
+    assert!(!orphan.exists());
+    assert!(cache.join(scanner::sha256(b"new content")).is_file());
+}
+
+#[test]
+fn cache_counts_a_new_hash_once_even_when_two_documents_use_it() {
+    let (_dir, engine, root) = fixture();
+    let root = Path::new(&root);
+    fs::write(root.join("a.md"), "same").unwrap();
+    fs::write(root.join("b.md"), "same").unwrap();
+    let cache = engine.data_dir().join("document-cache");
+    fs::create_dir(&cache).unwrap();
+    fs::File::create(cache.join("quota-fixture"))
+        .unwrap()
+        .set_len(256 * MIB as u64 - 4)
+        .unwrap();
+    assert_eq!(scan(&engine)["sources"][0]["state"], "online");
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 2);
+    assert_eq!(engine.knowledge().list_project_documents("p", 0).unwrap()["documents"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cache_commit_failure_reclaims_only_new_unreferenced_blobs() {
+    let (_dir, engine, root) = fixture();
+    let root = Path::new(&root);
+    fs::write(root.join("retained.md"), "keep").unwrap();
+    scan(&engine);
+    fs::write(root.join("shared.md"), "keep").unwrap();
+    fs::write(root.join("new.md"), "uncommitted").unwrap();
+    let c = rusqlite::Connection::open(engine.data_dir().join("devdock.sqlite3")).unwrap();
+    c.execute_batch("CREATE TABLE failure_blob(id TEXT REFERENCES document_versions(version_id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER fail_version AFTER INSERT ON document_versions BEGIN INSERT INTO failure_blob VALUES('missing'); END;").unwrap();
+    let result = engine.knowledge().scan_with_executable(
+        &["s".into()],
+        true,
+        Path::new(env!("CARGO_BIN_EXE_devdock-cli")),
+        Duration::from_secs(5),
+    );
+    assert!(result.unwrap_err().contains("FOREIGN KEY constraint failed"));
+    let cache = engine.data_dir().join("document-cache");
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    assert!(cache.join(scanner::sha256(b"keep")).is_file());
+    assert_eq!(engine.knowledge().list_project_documents("p", 0).unwrap()["documents"].as_array().unwrap().len(), 1);
 }
 
 #[test]

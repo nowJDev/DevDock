@@ -2,13 +2,18 @@
 use super::{err, now, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const RETAINED_OBSERVATIONS: i64 = 12;
 const RETAINED_RUNS: i64 = 32;
 const RUN_MAX_AGE_SECONDS: i64 = 120;
 // 45초 새로고침의 초기에 읽은 원문도 결과 저장까지 유효하게 유지한다.
 pub(super) const MIN_FRESH_SECONDS: i64 = 60;
+pub(super) const LEGACY_COMPLETE_SCAN_AT: &str =
+    "CASE WHEN json_extract(scan.payload,'$.referencesOnly')=1
+          THEN json_extract(scan.payload,'$.lastCompleteSuccessAt')
+          WHEN json_extract(scan.payload,'$.state')='online'
+          THEN json_extract(scan.payload,'$.lastSuccessAt') END";
 
 pub(super) struct RefreshScope {
     pub(super) basis_id: Option<String>,
@@ -86,12 +91,34 @@ pub(super) fn recent(at: &str, max_age_seconds: i64) -> bool {
     })
 }
 
+pub(super) fn verify_review_scope(
+    db: &Connection,
+    observation_id: &str,
+    project_id: &str,
+) -> Result<()> {
+    let finished_at: Option<String> = db.query_row(
+        "SELECT r.finished_at
+         FROM document_official_refresh_runs r JOIN document_config c ON c.id=1
+         WHERE r.observation_id=?1 AND (r.project_id IS NULL OR r.project_id=?2)
+           AND r.config_revision=c.revision",
+        params![observation_id, project_id],
+        |row| row.get(0),
+    ).optional().map_err(err)?;
+    match finished_at {
+        Some(at) if recent(&at, RUN_MAX_AGE_SECONDS) => Ok(()),
+        Some(_) => Err("official_observation_expired".into()),
+        None => Err("official_observation_scope_changed".into()),
+    }
+}
+
 fn required_documents(
     db: &Connection,
     source: &str,
     project: Option<&str>,
     basis: Option<&str>,
+    projects: Option<&[&str]>,
 ) -> Result<Vec<(String, String)>> {
+    let selected_projects = projects.map(serde_json::to_string).transpose().map_err(err)?;
     let mut query = db.prepare(
         "SELECT DISTINCT d.document_id, json_extract(d.payload,'$.path')
          FROM progress_bases b
@@ -102,6 +129,7 @@ fn required_documents(
          JOIN document_sources s ON s.source_id=d.source_id
          WHERE d.source_id=?1 AND (?2 IS NULL OR b.project_id=?2)
            AND (?3 IS NULL OR b.basis_id=?3)
+           AND (?4 IS NULL OR b.project_id IN (SELECT value FROM json_each(?4)))
            AND l.review_state='accepted'
            AND (l.method!='crossChecked' OR json_extract(v.payload,'$.crossCheckedProject')=b.project_id)
            AND json_extract(s.payload,'$.enabled')=1
@@ -117,7 +145,7 @@ fn required_documents(
          ORDER BY 2"
     ).map_err(err)?;
     let rows = query
-        .query_map(params![source, project, basis], |row| {
+        .query_map(params![source, project, basis, selected_projects], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .map_err(err)?;
@@ -125,7 +153,19 @@ fn required_documents(
 }
 
 pub(super) fn required_paths(db: &Connection, source: &str) -> Result<Vec<String>> {
-    Ok(required_documents(db, source, None, None)?
+    Ok(required_documents(db, source, None, None, None)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
+}
+
+pub(super) fn selected_paths(
+    db: &Connection,
+    source: &str,
+    projects: &[&str],
+    basis: Option<&str>,
+) -> Result<Vec<String>> {
+    Ok(required_documents(db, source, None, basis, Some(projects))?
         .into_iter()
         .map(|(_, path)| path)
         .collect())
@@ -137,7 +177,7 @@ pub(super) fn is_required(
     project: &str,
     document: &str,
 ) -> Result<bool> {
-    Ok(required_documents(db, source, Some(project), None)?
+    Ok(required_documents(db, source, Some(project), None, None)?
         .into_iter()
         .any(|(id, _)| id == document))
 }
@@ -148,7 +188,7 @@ pub(super) fn required_basis_paths(
     project: &str,
     basis: &str,
 ) -> Result<Vec<String>> {
-    Ok(required_documents(db, source, Some(project), Some(basis))?
+    Ok(required_documents(db, source, Some(project), Some(basis), None)?
         .into_iter()
         .map(|(_, path)| path)
         .collect())
@@ -168,7 +208,7 @@ pub(super) fn record_source(
         revision,
         checked_at,
         checked_paths,
-        required_documents(db, source, None, None)?,
+        required_documents(db, source, None, None, None)?,
     )
 }
 
@@ -188,11 +228,49 @@ pub(super) fn record_basis_source(
         revision,
         checked_at,
         checked_paths,
-        required_documents(db, source, Some(project), Some(basis))?,
+        required_documents(db, source, Some(project), Some(basis), None)?,
     )
 }
 
-fn record_documents(
+pub(super) fn selected_documents(
+    db: &Connection,
+    source: &str,
+    projects: &[&str],
+    basis: Option<&str>,
+    required_paths: &[String],
+) -> Result<Vec<(String, String)>> {
+    let required: HashSet<_> = required_paths.iter().map(|path| path.to_lowercase()).collect();
+    Ok(required_documents(db, source, None, basis, Some(projects))?
+        .into_iter()
+        .filter(|(_, path)| required.contains(&path.to_lowercase()))
+        .collect())
+}
+
+pub(super) fn observed_metadata(
+    db: &Connection,
+    observation_id: &str,
+) -> Result<HashMap<String, Value>> {
+    let mut query = db.prepare(
+        "SELECT d.source_id,d.normalized_path,v.bytes,json_extract(d.payload,'$.mtime')
+         FROM document_official_observations o
+         JOIN documents d USING(document_id)
+         JOIN document_versions v ON v.version_id=o.version_id AND v.sha256=o.sha256
+         WHERE o.observation_id=?1 AND o.sha256=json_extract(d.payload,'$.sha256')",
+    ).map_err(err)?;
+    let rows = query.query_map([observation_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?, row.get::<_, Option<String>>(3)?))
+    }).map_err(err)?;
+    let mut metadata = HashMap::<String, Value>::new();
+    for row in rows {
+        let (source, path, bytes, mtime) = row.map_err(err)?;
+        metadata.entry(source).or_insert_with(|| json!({}))[path] =
+            json!({"bytes":bytes,"mtime":mtime});
+    }
+    Ok(metadata)
+}
+
+pub(super) fn record_documents(
     db: &Connection,
     observation_id: &str,
     revision: i64,

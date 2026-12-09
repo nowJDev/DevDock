@@ -19,6 +19,7 @@ export interface ProjectGitState {state:'ready'|'unavailable';branch?:string;hea
 export interface GitRefreshRecord {root:string;result:ProjectGitState;lastSuccess?:{remote:RemoteGitState;identity?:string}}
 export interface RefreshLogEntry {
  category:'documents'|'git'|'daemon'|'progress'|'refresh';
+ phase?:'official'|'references';
  state:string;
  message?:string;
  projectId?:string;
@@ -30,7 +31,7 @@ export interface RefreshLogEntry {
  ref?:string;
  source?:RefreshSourceResult;
 }
-export type RefreshStageId='documents'|'progress'|'screen'|'daemon'|'git';
+export type RefreshStageId='documents'|'progress'|'screen'|'references'|'daemon'|'git';
 export type RefreshStageOutcome='completed'|'warning'|'skipped';
 export interface RefreshStageTiming {id:RefreshStageId;status:RefreshStageOutcome;elapsedMs?:number}
 export interface DaemonRefreshResult {
@@ -39,6 +40,8 @@ export interface DaemonRefreshResult {
  daemonView?:Pick<Snapshot,'registryRevision'|'daemons'>;
 }
 export interface RefreshLog {
+ runId?:string;
+ screenReadyMs?:number;
  projectId?:string;
  sourceIds?:string[];
  basisId?:string;

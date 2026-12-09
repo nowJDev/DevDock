@@ -158,7 +158,7 @@ impl KnowledgeService {
         }
         bump(&tx, expected)?;
         tx.execute("INSERT INTO document_sources(source_id,payload) VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload",params![s.source_id,serde_json::to_string(&s).map_err(err)?]).map_err(err)?;
-        tx.execute("INSERT INTO document_scan_state VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET payload=json_set(json_remove(document_scan_state.payload,'$.lastHashAt','$.nextRetryAt'),'$.state','unknown','$.failures',0)",params![s.source_id,json!({"sourceId":s.source_id,"state":"unknown","failures":0}).to_string()]).map_err(err)?;
+        tx.execute("INSERT INTO document_scan_state VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET payload=json_set(json_remove(document_scan_state.payload,'$.lastHashAt','$.nextRetryAt','$.referencesOnly','$.lastCompleteSuccessAt'),'$.state','unknown','$.failures',0)",params![s.source_id,json!({"sourceId":s.source_id,"state":"unknown","failures":0}).to_string()]).map_err(err)?;
         tx.commit().map_err(err)?;
         self.get_document_config()
     }

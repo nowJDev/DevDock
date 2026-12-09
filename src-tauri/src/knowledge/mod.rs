@@ -14,6 +14,7 @@ pub mod publisher;
 mod refresh_ack;
 mod refresh_changes;
 mod refresh_cutover;
+pub(crate) mod refresh_run;
 mod reviewed_refresh;
 pub mod report_ipc;
 mod report_picker;

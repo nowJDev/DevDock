@@ -35,7 +35,7 @@ it('loads the dashboard once at startup and waits for a manual refresh',async()=
   await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));});
   expect(api.snapshot).toHaveBeenCalledTimes(2);
   expect(api.refresh).toHaveBeenCalledTimes(1);
-  expect(execute).toHaveBeenCalledWith('refresh_project_sources',{projectId:null});
+  expect(execute).toHaveBeenCalledWith('begin_project_refresh',{projectId:null});
  }finally{
   vi.useRealTimers();
  }
@@ -45,7 +45,8 @@ it('shows progress until project sources finish and starts a new check after com
  const api=dashboardFixture();
  const scan=deferred<{sources:unknown[]}>();
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='begin_project_refresh')return {...await scan.promise,runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -84,11 +85,12 @@ it('publishes project counts before the daemon and Git finish, then reports thei
  vi.mocked(api.refresh).mockImplementation(()=>daemon.promise);
  vi.mocked(api.snapshot).mockResolvedValueOnce(initial).mockResolvedValue(updated);
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
-  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='begin_project_refresh')return {...await scan.promise,runId:'run'} as T;
   if(command==='sync_project_progress'){
    expect(args?.observationId).toBe('document-observation');
    return {projects:[{projectId:project.id,updatedTasks:1,appliedDocuments:1}]} as T;
   }
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -97,13 +99,13 @@ it('publishes project counts before the daemon and Git finish, then reports thei
  const refresh=screen.getByRole('button',{name:'지금 확인'});
  fireEvent.click(refresh);
  const running=screen.getByRole('region',{name:'새로고침 진행 상태'});
- expect(within(running).getByRole('status')).toHaveTextContent('0/5 처리');
+ expect(within(running).getByRole('status')).toHaveTextContent('0/6 처리');
  expect(within(row).getByText('완료 보고 1')).toBeVisible();
 
  await act(async()=>{scan.resolve({sources:[{sourceId:'official',projectIds:[project.id],state:'online'}],observationId:'document-observation'});});
  expect(await within(row).findByText('완료 보고 2')).toBeVisible();
  expect(within(running).getByText('자동 반영 1건')).toBeVisible();
- expect(within(running).getByRole('status')).toHaveTextContent('3/5 처리');
+ expect(within(running).getByRole('status')).toHaveTextContent('4/6 처리');
  expect(within(running).getByText('데몬 조회').closest('li')).toHaveTextContent('진행 중');
  expect(within(running).getByText('Git 조회').closest('li')).toHaveTextContent('진행 중');
  fireEvent.click(refresh);
@@ -112,18 +114,18 @@ it('publishes project counts before the daemon and Git finish, then reports thei
  await act(async()=>{daemon.resolve({pollState:'completed',daemonIssues:[],daemonView:{registryRevision:first.registryRevision,daemons:[healthy]}});});
  const operations=screen.getByRole('region',{name:'데몬·근태 요약'});
  expect(within(operations).getByText('응답 정상')).toBeVisible();
- expect(within(running).getByRole('status')).toHaveTextContent('4/5 처리');
+ expect(within(running).getByRole('status')).toHaveTextContent('5/6 처리');
  expect(refresh).toBeDisabled();
 
  await act(async()=>{git.resolve({state:'ready',checkedAt:first.now,remote:{state:'failed',checkedAt:first.now,detail:'원격 서버 시간 초과'}});});
  const result=await screen.findByRole('region',{name:'새로고침 결과'});
- expect(within(result).getByRole('status')).toHaveTextContent('5/5 처리');
+ expect(within(result).getByRole('status')).toHaveTextContent('6/6 처리');
  expect(within(result).getByText('Git 조회').closest('li')).toHaveTextContent('확인 필요');
  expect(within(result).getByText('원격 서버 시간 초과')).toBeVisible();
  expect(within(row).getByText('완료 보고 2')).toBeVisible();
  expect(refresh).toBeEnabled();
  expect(writeRefreshLog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-  observationId:'document-observation',stages:expect.arrayContaining([
+  runId:'run',screenReadyMs:expect.any(Number),observationId:'document-observation',stages:expect.arrayContaining([
    {id:'screen',status:'completed',elapsedMs:expect.any(Number)},
    {id:'git',status:'warning',elapsedMs:expect.any(Number)},
   ]),
@@ -143,7 +145,8 @@ it('keeps the dashboard’s newer freshness assessment after a slow document che
  vi.mocked(api.refresh).mockResolvedValue({pollState:'completed',daemonIssues:[],
   daemonView:{registryRevision:initial.registryRevision,daemons:[fresh]}});
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='begin_project_refresh')return {...await scan.promise,runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -154,6 +157,55 @@ it('keeps the dashboard’s newer freshness assessment after a slow document che
  await act(async()=>{scan.resolve({sources:[]});});
  await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(operations).queryByText('응답 정상')).not.toBeInTheDocument();
+});
+
+it('commits the new project cards before starting reference collection and retains them on a cache warning',async()=>{
+ const api=dashboardFixture();
+ const writeRefreshLog=vi.fn(async()=>{});
+ api.writeRefreshLog=writeRefreshLog;
+ const first=await api.snapshot();
+ const [project]=first.projects;
+ const initial={...first,projects:[{...project,total:3,reportedComplete:1}]};
+ const latest={...first,projects:[{...project,total:3,reportedComplete:2}]};
+ const references=deferred<{sources:unknown[]}>();
+ vi.mocked(api.snapshot).mockResolvedValueOnce(initial).mockResolvedValue(latest);
+ const collect=vi.fn(async()=>{
+  const row=screen.getByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+  expect(within(row).getByText('완료 보고 2')).toBeVisible();
+  return references.promise;
+ });
+ const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
+  if(command==='begin_project_refresh')return {sources:[],runId:'run',observationId:'observation'} as T;
+  if(command==='sync_project_progress')return {projects:[{projectId:project.id,updatedTasks:1,appliedDocuments:1}]} as T;
+  if(command==='finish_project_refresh_references'){
+   expect(args).toEqual({runId:'run'});
+   return await collect() as T;
+  }
+  if(command==='project_refresh_changes')return {projects:[]} as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ const row=await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ await waitFor(()=>expect(collect).toHaveBeenCalledTimes(1));
+ const running=screen.getByRole('region',{name:'새로고침 진행 상태'});
+ expect(within(running).getByText('참고 자료 확인').closest('li')).toHaveTextContent('진행 중');
+ expect(within(running).getByText('프로젝트 화면 갱신').closest('li')).toHaveTextContent('완료');
+ expect(within(running).getByText('자동 반영 1건')).toBeVisible();
+ await act(async()=>{references.resolve({sources:[{
+  sourceId:'shared',name:'공용 인수인계',scope:'global',location:'local',projectIds:[project.id],state:'error',
+  cacheQuota:{usedBytes:264241152,requiredAdditionalBytes:8388608,limitBytes:268435456,reclaimedBytes:2097152},
+ }]});});
+ const result=await screen.findByRole('region',{name:'새로고침 결과'});
+ fireEvent.click(within(result).getByText(/공용 인수인계.*관련 프로젝트 1개/));
+ expect(within(result).getByText(/사용.*252 MiB.*추가 필요.*8 MiB.*한도.*256 MiB.*회수.*2 MiB/)).toBeVisible();
+ expect(within(result).getByText('자동 반영 1건')).toBeVisible();
+ expect(within(row).getByText('완료 보고 2')).toBeVisible();
+ expect(writeRefreshLog).toHaveBeenCalledWith(expect.objectContaining({
+  entries:expect.arrayContaining([expect.objectContaining({
+   category:'documents',phase:'references',source:expect.objectContaining({sourceId:'shared'}),
+  })]),
+ }));
 });
 
 it('refreshes a healthy project while keeping the last good counts for a failed project',async()=>{
@@ -170,7 +222,8 @@ it('refreshes a healthy project while keeping the last good counts for a failed 
  ]};
  vi.mocked(api.snapshot).mockResolvedValueOnce(first).mockResolvedValue(later);
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return {sources:[{sourceId:'nas',projectIds:['other'],state:'timeout',reason:'NAS 시간 초과'}]} as T;
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[{sourceId:'nas',projectIds:['other'],state:'timeout',reason:'NAS 시간 초과'}]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -196,7 +249,8 @@ it('reports a source check delay instead of completing a refresh when all projec
  const p=first.projects[0];
  first.projects=[p,{...p,id:'other',name:'두 번째 프로젝트'}];
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return {sources:[{sourceId:'local',projectIds:[p.id,'other'],state:'delayed',reason:'다른 문서 확인이 진행 중입니다.'}]} as T;
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[{sourceId:'local',projectIds:[p.id,'other'],state:'delayed',reason:'다른 문서 확인이 진행 중입니다.'}]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -213,6 +267,64 @@ const documents:ProjectRefreshReview['documents']=[{
  capturedAt:'2026-11-18T11:00:00+09:00',kind:'dailyLog',
 }];
 
+it.each([false,true])('opens an official review during reference collection (expired observation: %s)',async expired=>{
+ const api=dashboardFixture();
+ const references=deferred<{sources:unknown[]}>();
+ const reads=vi.fn(async(args?:Record<string,unknown>)=>{
+  if(expired&&args?.observationId)throw new Error('official_observation_expired');
+  return {projects:[{projectId:'p',mode:'legacy',documents:[{...documents[0],isBasisSource:true}]}]};
+ });
+ const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
+  if(command==='begin_project_refresh')return {runId:'run',observationId:'observed',sources:[]} as T;
+  if(command==='sync_project_progress')return {projects:[{projectId:'p',updatedTasks:0,appliedDocuments:0,basisResults:[
+   {basisId:'basis',name:'공식 기준',sourceIds:['official'],status:'review'},
+  ]}]} as T;
+  if(command==='finish_project_refresh_references')return await references.promise as T;
+  if(command==='project_refresh_changes')return await reads(args) as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ const review=await screen.findByRole('button',{name:'공식 기준 변경 검토'});
+ expect(reads).not.toHaveBeenCalled();
+ expect(review).toBeEnabled();
+ fireEvent.click(review);
+ expect(await screen.findByRole('heading',{name:'갱신 자료 1개'})).toBeVisible();
+ expect(reads).toHaveBeenNthCalledWith(1,{projectIds:['p'],observationId:'observed'});
+ if(expired)expect(reads).toHaveBeenNthCalledWith(2,{projectIds:['p']});
+ expect(screen.getByRole('region',{name:'새로고침 진행 상태'})).toBeVisible();
+ await act(async()=>{references.resolve({sources:[]});});
+ await screen.findByRole('region',{name:'새로고침 결과'});
+});
+
+it('retries only the reference list after a lookup error and keeps the dashboard stage successful',async()=>{
+ const api=dashboardFixture();
+ const requests:string[]=[];
+ const reads=vi.fn().mockRejectedValueOnce(new Error('자료 인덱스 잠금'))
+  .mockResolvedValueOnce({projects:[{projectId:'p',mode:'legacy',documents}]});
+ const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
+  requests.push(command);
+  if(command==='begin_project_refresh')return {runId:'run',sources:[]} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
+  if(command==='project_refresh_changes')return await reads() as T;
+  throw new Error(command);
+ };
+ render(<App api={api} knowledge={knowledgeFixture({execute}).api}/>);
+ await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
+ fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
+ let result=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(result).getByText('프로젝트 화면 갱신').closest('li')).toHaveTextContent('완료');
+ expect(within(result).getByText('참고 자료 확인').closest('li')).toHaveTextContent('확인 필요');
+ expect(within(result).getByText('참고 자료 조회 실패. 자료 인덱스 잠금')).toBeVisible();
+ fireEvent.click(within(result).getByRole('button',{name:'참고 자료 목록 다시 조회'}));
+ result=await screen.findByRole('region',{name:'새로고침 결과'});
+ expect(within(result).queryByText(/자료 인덱스 잠금/)).not.toBeInTheDocument();
+ expect(within(result).getByText('참고 자료 1건')).toBeVisible();
+ expect(requests).toEqual(['begin_project_refresh','finish_project_refresh_references','project_refresh_changes','project_refresh_changes']);
+ expect(api.snapshot).toHaveBeenCalledTimes(2);
+});
+
 it('groups shared collection problems and retries the selected source without rerunning Git or daemon checks',async()=>{
  const api=dashboardFixture();
  const snapshot=await api.snapshot();
@@ -223,7 +335,8 @@ it('groups shared collection problems and retries the selected source without re
  const requests:unknown[][]=[];
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
   requests.push([command,args]);
-  if(command==='refresh_project_sources'){
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references'){
    const shared={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'local',projectIds:[project.id,'other']};
    return args?.sourceIds
     ?{sources:[{...shared,state:'online',problems:[]}]} as T
@@ -266,12 +379,14 @@ it('groups shared collection problems and retries the selected source without re
  expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
  fireEvent.click(retry);
  summary=await screen.findByRole('region',{name:'새로고침 결과'});
- expect(within(summary).getByRole('status')).toHaveTextContent('3/3 처리');
+ expect(within(summary).getByRole('status')).toHaveTextContent('1/1 처리');
  expect(within(summary).queryByText('데몬 조회')).not.toBeInTheDocument();
  expect(within(summary).queryByText(/공용 인수인계/)).not.toBeInTheDocument();
  expect(within(summary).getByText(/프로젝트 참고 자료/)).toBeVisible();
  expect(within(summary).getAllByText(/원격 Git 확인/)).toHaveLength(2);
- expect(requests).toContainEqual(['refresh_project_sources',{projectId:null,sourceIds:['shared']}]);
+ expect(requests).toContainEqual(['finish_project_refresh_references',{sourceIds:['shared']}]);
+ expect(requests.filter(([command])=>command==='begin_project_refresh')).toHaveLength(1);
+ expect(requests.some(([command])=>command==='sync_project_progress')).toBe(false);
  expect(api.refresh).toHaveBeenCalledTimes(1);
  expect(checkGit).toHaveBeenCalledTimes(2);
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
@@ -291,14 +406,13 @@ it('passes official observations for partial sources and retries only the blocke
  let lookup=0;
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
   requests.push([command,args]);
-  if(command==='refresh_project_sources'){
+  if(command==='begin_project_refresh'){
    lookup++;
-   return {observationId:lookup===1?'first':lookup===2?'second':'third',historyError:lookup===1?'기록 저장 오류':undefined,sources:[{
-    sourceId:'official',projectIds:[project.id],state:lookup===3?'online':'partial',problems:args?.officialOnly
-     ?[{code:'missingFile',path:'CURRENT.md',official:true}]
-     :[{code:'invalidUtf8',path:'draft.txt'}],
+   return {runId:lookup===1?'run':undefined,observationId:lookup===1?'first':lookup===2?'second':'third',historyError:lookup===1?'기록 저장 오류':undefined,sources:[{
+    sourceId:'official',projectIds:[project.id],state:lookup===3?'online':'partial',problems:[{code:'missingFile',path:'CURRENT.md',official:true}],
    }]} as T;
   }
+  if(command==='finish_project_refresh_references')return {sources:[{sourceId:'official',projectIds:[project.id],state:'partial',problems:[{code:'invalidUtf8',path:'draft.txt'}]}]} as T;
   if(command==='sync_project_progress')return {projects:[{projectId:project.id,updatedTasks:0,appliedDocuments:0,basisResults:[{
    ...basis,status:args?.observationId==='third'?'confirmed':'failed',reason:'파일을 찾을 수 없습니다.',
    retainedVersions:[{versionId:'bound-v1',sha256:'abcdef123456789',capturedAt:snapshot.now,path:'current.md'}],
@@ -325,7 +439,7 @@ it('passes official observations for partial sources and retries only the blocke
  summary=await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(summary).queryByText(/공식 원문 확인 실패/)).not.toBeInTheDocument();
  expect(within(summary).getByText(/official.*수집 일부 실패/)).toBeVisible();
- expect(requests).toContainEqual(['refresh_project_sources',{projectId:project.id,sourceIds:['official','ledger'],officialOnly:true,basisId:'tracker'}]);
+ expect(requests).toContainEqual(['begin_project_refresh',{projectId:project.id,sourceIds:['official','ledger'],basisId:'tracker'}]);
 });
 
 it('automatically applies online documents before fetching the dashboard, reference documents, and chart',async()=>{
@@ -348,12 +462,12 @@ it('automatically applies online documents before fetching the dashboard, refere
   return {projectId,basisId,from,through,points:[],dailyPoints:[],workEntries:[]};
  });
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
-  if(command==='refresh_project_sources')return {sources:[
+  if(command==='begin_project_refresh')return {runId:'run',observationId:'official-observation',sources:[
    {sourceId:'official',projectIds:[project.id],state:'online'},
-   {sourceId:'nas',projectIds:[project.id],state:'timeout'},
   ]} as T;
+  if(command==='finish_project_refresh_references')return {sources:[{sourceId:'nas',projectIds:[project.id],state:'timeout'}]} as T;
   if(command==='sync_project_progress'){
-   expect(args).toEqual({projectId:null,successfulSourceIds:['official']});
+   expect(args).toEqual({projectId:null,successfulSourceIds:['official'],observationId:'official-observation'});
    requests.push('sync');
    return await syncProgress() as T;
   }
@@ -385,8 +499,8 @@ it('automatically applies online documents before fetching the dashboard, refere
  expect(within(overview).getByText('완료 보고 2')).toBeVisible();
  await waitFor(()=>expect(requests).toHaveLength(4));
  expect(requests[0]).toBe('sync');
- expect(requests.slice(1,3)).toEqual(expect.arrayContaining(['dashboard','references']));
- expect(requests[3]).toBe('history');
+ expect(requests[1]).toBe('dashboard');
+ expect(requests.slice(2)).toEqual(expect.arrayContaining(['history','references']));
  expect(api.history).not.toHaveBeenCalled();
 });
 
@@ -403,12 +517,13 @@ it.each(['legacy','managed'] as const)('refreshes Git and source data from the %
  let complete=1;
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
   requests.push([command,args]);
-  if(command==='refresh_project_sources')return await scan.promise as T;
+  if(command==='begin_project_refresh')return {...await scan.promise,runId:'run',observationId:'observation'} as T;
   if(command==='sync_project_progress'){
    complete=2;
    project.reportedComplete=complete;
    return {projects:[{projectId:args?.projectId,updatedTasks:1,appliedDocuments:1}]} as T;
   }
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   throw new Error(command);
  };
@@ -425,11 +540,11 @@ it.each(['legacy','managed'] as const)('refreshes Git and source data from the %
  await waitFor(()=>expect(history).toHaveBeenCalledExactlyOnceWith(project.id,basisId,'2026-10-20','2026-11-18'));
  fireEvent.click(button);
  expect(button).toBeDisabled();
- expect(requests).toContainEqual(['refresh_project_sources',{projectId:project.id}]);
+ expect(requests).toContainEqual(['begin_project_refresh',{projectId:project.id}]);
  await waitFor(()=>expect(checkGit).toHaveBeenCalledExactlyOnceWith(project.id,true));
  expect(api.refresh).not.toHaveBeenCalled();
  await act(async()=>{scan.resolve({sources:[{sourceId:'official',projectIds:[project.id],state:'online'}]});});
- expect(requests).toContainEqual(['sync_project_progress',{projectId:project.id,successfulSourceIds:['official']}]);
+ expect(requests).toContainEqual(['sync_project_progress',{projectId:project.id,successfulSourceIds:['official'],observationId:'observation'}]);
  const result=await screen.findByRole('region',{name:'새로고침 결과'});
  expect(within(result).getByText('원격 Git 확인 · origin/main dcdb670')).toBeVisible();
  expect(within(result).queryByText('두 번째 프로젝트')).not.toBeInTheDocument();
@@ -450,11 +565,12 @@ it('retains progress and reference documents after a project sync error and a re
  const requests:unknown[][]=[];
  const execute:KnowledgeApi['execute']=async<T,>(command:string,args?:Record<string,unknown>)=>{
   requests.push([command,args]);
-  if(command==='refresh_project_sources')return {sources:[{sourceId:'official',projectIds:[project.id],state:'online'}]} as T;
+  if(command==='begin_project_refresh')return {runId:'run',observationId:'observation',sources:[{sourceId:'official',projectIds:[project.id],state:'online'}]} as T;
   if(command==='sync_project_progress'){
    if(args?.projectId)throw new Error('일시적 연결 실패');
    return {projects:[{projectId:project.id,updatedTasks:0,appliedDocuments:0,error:'문서 연결 충돌'}]} as T;
   }
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[{projectId:project.id,mode:'legacy',documents}]} as T;
   throw new Error(command);
  };
@@ -463,10 +579,10 @@ it('retains progress and reference documents after a project sync error and a re
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  expect(await screen.findByText(/진행률 자동 반영 실패.*문서 연결 충돌/)).toBeVisible();
  expect(within(overview).getByText('완료 보고 1')).toBeVisible();
- expect(screen.getByRole('button',{name:'샘플 프로젝트 자료 보기'})).toBeVisible();
+ expect(await screen.findByRole('button',{name:'샘플 프로젝트 자료 보기'})).toBeVisible();
  fireEvent.click(screen.getByRole('button',{name:'샘플 프로젝트 다시 확인'}));
  expect(await screen.findByText(/진행률 자동 반영 실패.*일시적 연결 실패/)).toBeVisible();
- expect(requests).toContainEqual(['sync_project_progress',{projectId:project.id,successfulSourceIds:['official']}]);
+ expect(requests).toContainEqual(['sync_project_progress',{projectId:project.id,successfulSourceIds:['official'],observationId:'observation'}]);
  expect(within(overview).getByText('완료 보고 1')).toBeVisible();
  expect(screen.getByRole('button',{name:'샘플 프로젝트 자료 보기'})).toBeVisible();
 });
@@ -482,7 +598,7 @@ it('keeps document refresh read only when previewing the workspace',async()=>{
  await screen.findByRole('button',{name:'샘플 프로젝트 일별 진행현황 보기'});
  fireEvent.click(screen.getByRole('button',{name:'지금 확인'}));
  expect(await screen.findByText(/읽기 전용 미리보기/)).toBeVisible();
- expect(requests).toEqual([['project_refresh_changes',{projectIds:[]}]]);
+ expect(requests).toEqual([['project_refresh_changes',{projectIds:['p']}]]);
 });
 
 
@@ -499,7 +615,8 @@ it('records current technical failures and pending changes, including a review-o
  let needsReview=true;
  const source={sourceId:'shared',name:'공용 인수인계',scope:'global',location:'nas',projectIds:[projectId],state:'partial',problems:[{code:'invalidUtf8',path:'handover.md'}]};
  const execute:KnowledgeApi['execute']=async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return {observationId:'run',sources:failed?[source,{sourceId:'pending',state:'delayed',projectIds:[projectId]}]:[]} as T;
+  if(command==='begin_project_refresh')return {runId:'run',observationId:'run',sources:failed?[{sourceId:'pending',state:'delayed',projectIds:[projectId]}]:[]} as T;
+  if(command==='finish_project_refresh_references')return {sources:failed?[source]:[]} as T;
   if(command==='sync_project_progress')return {projects:[{projectId,updatedTasks:0,appliedDocuments:0,basisResults:[
    {basisId:'official',sourceIds:['shared'],status:failed?'failed':'confirmed',reason:'원문 확인 실패'},
    {basisId:'review',name:'현장 수락 체크리스트',sourceIds:['shared'],status:needsReview?'review':'confirmed',reason:'공식 원문의 변경을 검토해 주세요.'},
@@ -514,7 +631,7 @@ it('records current technical failures and pending changes, including a review-o
  await waitFor(()=>expect(writeRefreshLog).toHaveBeenCalledTimes(1));
  expect(writeRefreshLog).toHaveBeenCalledWith(expect.objectContaining({observationId:'run',entries:expect.arrayContaining([
   {category:'daemon',state:'unknown',daemonId:'A',message:'프록시 연결 실패'},
-  {category:'documents',state:'partial',source},
+  {category:'documents',phase:'references',state:'partial',source},
   expect.objectContaining({category:'documents',state:'delayed',source:expect.objectContaining({sourceId:'pending'})}),
   expect.objectContaining({category:'git',state:'failed',projectId,ref:'origin/main',message:'원격 연결 실패'}),
   expect.objectContaining({category:'progress',state:'failed',projectId,basisId:'official',message:'원문 확인 실패'}),

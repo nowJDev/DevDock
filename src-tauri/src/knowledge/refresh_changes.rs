@@ -1,5 +1,5 @@
 // 수집한 문서 중 현재 진행에 아직 반영하지 않은 최신 자료를 찾는다.
-use super::{err, KnowledgeService, Result};
+use super::{err, official_observations, KnowledgeService, Result};
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -7,6 +7,14 @@ use std::collections::{HashMap, HashSet};
 
 impl KnowledgeService {
     pub fn project_refresh_changes(&self, project_ids: &[String]) -> Result<Value> {
+        self.project_refresh_changes_observed(project_ids, None)
+    }
+
+    pub(super) fn project_refresh_changes_observed(
+        &self,
+        project_ids: &[String],
+        observation_id: Option<&str>,
+    ) -> Result<Value> {
         let registry = self.engine.registry()?;
         let active: Vec<_> = registry["projects"]
             .as_array()
@@ -35,7 +43,10 @@ impl KnowledgeService {
                 .filter_map(|value| value["sourceCapturedAt"].as_str())
                 .filter_map(|value| DateTime::parse_from_rfc3339(value).ok())
                 .max();
-            projects.push(refresh_project(&transaction, id, baseline.as_ref())?);
+            if let Some(observation_id) = observation_id {
+                official_observations::verify_review_scope(&transaction, observation_id, id)?;
+            }
+            projects.push(refresh_project(&transaction, id, baseline.as_ref(), observation_id)?);
         }
         transaction.commit().map_err(err)?;
         Ok(json!({"projects": projects}))
@@ -46,6 +57,7 @@ fn refresh_project(
     connection: &Connection,
     id: &str,
     baseline: Option<&DateTime<chrono::FixedOffset>>,
+    observation_id: Option<&str>,
 ) -> Result<Value> {
     let mode = connection
         .query_row(
@@ -62,7 +74,9 @@ fn refresh_project(
                 v.sha256, v.bytes, v.captured_at, v.kind, v.authored_date,
                 json_extract(d.payload,'$.mtime'),
                 EXISTS (SELECT 1 FROM project_refresh_acknowledgments a
-                        WHERE a.project_id=l.project_id AND a.version_id=v.version_id)
+                        WHERE a.project_id=l.project_id AND a.version_id=v.version_id),
+                json_extract(scan.payload,'$.state') IS NOT 'online'
+                OR COALESCE(json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt'),0)
          FROM document_project_links l
          JOIN documents d USING(document_id)
          JOIN document_versions v ON v.document_id=d.document_id
@@ -74,8 +88,6 @@ fn refresh_project(
              AND json_extract(s.payload,'$.archived') IS NOT 1
              AND v.kind!='generatedPublication'
              AND (l.method!='crossChecked' OR json_extract(v.payload,'$.crossCheckedProject')=l.project_id)
-             AND (json_extract(scan.payload,'$.state') IS NOT 'online'
-                 OR json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt'))
          ORDER BY v.captured_at DESC, v.version_id",
     ).map_err(err)?;
     let rows = query
@@ -94,13 +106,14 @@ fn refresh_project(
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, bool>(10)?,
+                row.get::<_, bool>(11)?,
             ))
         })
         .map_err(err)?;
     let reviews = document_reviews(connection, id)?;
     let mut pending = Vec::new();
     for row in rows {
-        let (mut document, authored_date, modified, acknowledged) = row.map_err(err)?;
+        let (mut document, authored_date, modified, acknowledged, fresh_reference) = row.map_err(err)?;
         let version = document["versionId"]
             .as_str()
             .ok_or("missing document version")?;
@@ -108,6 +121,17 @@ fn refresh_project(
             .as_str()
             .ok_or("missing document id")?;
         if let Some(used_by) = bindings.get(document_id) {
+            if observation_id.is_some() || !fresh_reference {
+                let source = document["sourceId"].as_str().ok_or("missing document source")?;
+                let hash = document["sha256"].as_str().ok_or("missing document hash")?;
+                if !official_observations::is_required(connection, source, id, document_id)?
+                    || !matches!(official_observations::observation(
+                        connection, document_id, version, hash, observation_id,
+                    )?, official_observations::Observation::Confirmed(_))
+                {
+                    continue;
+                }
+            }
             let requires_review = used_by
                 .iter()
                 .any(|(_, accepted, development)| accepted != version && *development);
@@ -121,7 +145,9 @@ fn refresh_project(
             {
                 pending.push(document);
             }
-        } else if !acknowledged
+        } else if observation_id.is_none()
+            && fresh_reference
+            && !acknowledged
             && useful_document(&document)
             && newer_than_baseline(
                 &document,

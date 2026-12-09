@@ -512,13 +512,13 @@ pub(super) fn current_document(
     previous_version: &str,
     confirmation: Confirmation<'_>,
 ) -> Result<Option<DocumentVersions>> {
+    let complete_scan_at = official_observations::LEGACY_COMPLETE_SCAN_AT;
     let document = db.query_row(
-        "SELECT d.source_id, json_extract(d.payload,'$.path'),
+        &format!("SELECT d.source_id, json_extract(d.payload,'$.path'),
                 previous.version_id, previous.sha256, active.version_id, active.sha256, d.document_id,
-                CASE WHEN json_extract(scan.payload,'$.state')='online'
-                      AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
+                CASE WHEN json_extract(d.payload,'$.lastSeenAt')=({complete_scan_at})
                       AND json_extract(scan.payload,'$.lastHashAt') IS NOT NULL
-                     THEN json_extract(scan.payload,'$.lastSuccessAt') END
+                     THEN json_extract(d.payload,'$.lastSeenAt') END
          FROM document_versions previous
          JOIN documents d ON d.document_id=previous.document_id
          JOIN document_versions active ON active.document_id=d.document_id
@@ -536,7 +536,7 @@ pub(super) fn current_document(
                     AND json_extract(s.payload,'$.projectId')=l.project_id))
            AND (l.method!='crossChecked' OR
                (json_extract(previous.payload,'$.crossCheckedProject')=l.project_id
-                AND json_extract(active.payload,'$.crossCheckedProject')=l.project_id))",
+                 AND json_extract(active.payload,'$.crossCheckedProject')=l.project_id))"),
         params![previous_version, project],
         |row| {
             Ok(DocumentVersions {

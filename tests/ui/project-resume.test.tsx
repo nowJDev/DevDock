@@ -16,7 +16,8 @@ it('refreshes Git and copies only the selected project’s handover and Git stat
   remote:remote?{state:'ok' as const,ref:'origin/main',head:id+'-remote',checkedAt}:undefined,
  }));
  const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string,args?:Record<string,unknown>)=>{
-  if(command==='refresh_project_sources')return {sources:[]} as T;
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   if(command==='get_project_resume_documents')return {handovers:[{
    path:`C:/handovers/${args?.projectId}.md`,previousRemote:{ref:'origin/main',head:`${args?.projectId}-previous`},
@@ -78,7 +79,8 @@ it('keeps the last confirmed remote result and allows handover selection after a
   remote:remote?{state:fail?'failed' as const:'ok' as const,ref:'origin/main',head:fail?undefined:'last-confirmed',checkedAt}:undefined,
  }));
  const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return {sources:[]} as T;
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   return {handovers:[{path:'C:/handovers/new.md',date:'2026-11-20'},{path:'C:/handovers/closeout.md',date:'2026-11-20',nextTask:{id:'T-A02'}}],ledgers:[],issues:[]} as T;
  }});
@@ -117,7 +119,8 @@ it('uses the remote baseline without hiding the local feature branch and keeps i
   remote:remote?{state:fail?'failed' as const:'ok' as const,ref:'origin/main',head:fail?undefined:'baseline-head',checkedAt}:undefined,
  }));
  const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string)=>{
-  if(command==='refresh_project_sources')return {sources:[]} as T;
+  if(command==='begin_project_refresh')return {sources:[],runId:'run'} as T;
+  if(command==='finish_project_refresh_references')return {sources:[]} as T;
   if(command==='project_refresh_changes')return {projects:[]} as T;
   return {handovers:[],ledgers:[],issues:[]} as T;
  }});

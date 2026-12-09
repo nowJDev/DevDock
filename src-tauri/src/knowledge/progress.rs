@@ -524,13 +524,13 @@ impl KnowledgeService {
         let mut checked = Vec::new();
         let mut covered = HashSet::new();
         let mut changed = false;
+        let complete_scan_at = official_observations::LEGACY_COMPLETE_SCAN_AT;
         for id in versions {
             let document = c.query_row(
-                "SELECT d.document_id, d.source_id, active.version_id, active.sha256, v.sha256,
+                &format!("SELECT d.document_id, d.source_id, active.version_id, active.sha256, v.sha256,
                         json_extract(s.payload,'$.location'),
-                        CASE WHEN json_extract(scan.payload,'$.state')='online'
-                             AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
-                             THEN json_extract(scan.payload,'$.lastSuccessAt') END
+                        CASE WHEN json_extract(d.payload,'$.lastSeenAt')=({complete_scan_at})
+                             THEN json_extract(d.payload,'$.lastSeenAt') END
                  FROM document_versions v
                  JOIN documents d USING(document_id)
                  JOIN document_versions active ON active.document_id=d.document_id
@@ -544,7 +544,7 @@ impl KnowledgeService {
                         OR (json_extract(s.payload,'$.scope')='project' AND json_extract(s.payload,'$.projectId')=l.project_id))
                    AND (l.method!='crossChecked'
                         OR (json_extract(v.payload,'$.crossCheckedProject')=l.project_id
-                            AND json_extract(active.payload,'$.crossCheckedProject')=l.project_id))",
+                            AND json_extract(active.payload,'$.crossCheckedProject')=l.project_id))"),
                 params![id.as_str(), basis["projectId"].as_str()],
                 |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,

@@ -680,10 +680,12 @@ pub mod desktop {
                 })],
             };
             let report = RefreshLog {
+                run_id: None,
                 project_id: None,
                 source_ids: None,
                 basis_id: None,
                 observation_id: None,
+                screen_ready_ms: None,
                 entries,
                 stages: vec![],
                 document_timings: vec![],

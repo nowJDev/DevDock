@@ -293,13 +293,16 @@ impl KnowledgeService {
         if let Some(id) = observation_id {
             official_observations::refresh_scope(c, id, Some(project))?;
         }
+        let complete_scan_at = official_observations::LEGACY_COMPLETE_SCAN_AT;
         for version in job["inputVersionIds"].as_array().ok_or("missing inputs")? {
             let version = version.as_str().ok_or("invalid input version")?;
             let current = c.query_row(
-                "SELECT d.document_id, d.source_id, v.sha256,
+                &format!("SELECT d.document_id, d.source_id, v.sha256,
                         CASE WHEN json_extract(scan.payload,'$.state')='online'
                              AND json_extract(d.payload,'$.lastSeenAt')=json_extract(scan.payload,'$.lastSuccessAt')
-                             THEN json_extract(scan.payload,'$.lastSuccessAt') END
+                             THEN json_extract(d.payload,'$.lastSeenAt') END,
+                        CASE WHEN json_extract(d.payload,'$.lastSeenAt')=({complete_scan_at})
+                             THEN json_extract(d.payload,'$.lastSeenAt') END
                     FROM document_versions v
                     JOIN documents d USING(document_id)
                     JOIN document_project_links l USING(document_id)
@@ -311,12 +314,13 @@ impl KnowledgeService {
                       AND json_extract(source.payload,'$.enabled')=1 AND json_extract(source.payload,'$.archived') IS NOT 1
                       AND (json_extract(source.payload,'$.scope')='global'
                            OR (json_extract(source.payload,'$.scope')='project'
-                               AND json_extract(source.payload,'$.projectId')=l.project_id))",
+                               AND json_extract(source.payload,'$.projectId')=l.project_id))"),
                 params![version, project],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                          row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+                          row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?,
+                          row.get::<_, Option<String>>(4)?)),
             ).optional().map_err(err)?;
-            let Some((document, source, hash, legacy_at)) = current else {
+            let Some((document, source, hash, reference_at, legacy_at)) = current else {
                 return Err("analysis_source_version_conflict".into());
             };
             let verified = if official_observations::is_required(c, &source, project, &document)? {
@@ -325,7 +329,7 @@ impl KnowledgeService {
                     .checked_at(c, &document, version, &hash, legacy_at)?
                     .is_some()
             } else {
-                legacy_at.is_some()
+                reference_at.is_some()
                     && (observation_id.is_none() || online_sources.contains(&source))
             };
             if !verified {
