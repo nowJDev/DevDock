@@ -10,6 +10,7 @@ export interface DocumentSource {
   sourceId: string; scope: 'global' | 'project'; projectId?: string | null;
   location: 'local' | 'nas'; root: string; roles: string[]; enabled: boolean;
   include?: string[]; exclude?: string[]; archived?: boolean; publishTargets?: PublishTarget[];
+  largeReferencePaths?: string[];
 }
 export interface DocumentConfigView { revision: number; nasIntervalSec: number; localIntervalSec: 5; sources: DocumentSource[] }
 export interface SourceSpan { versionId: string; sha256: string; locator: { lines: { start: number; end: number } } | { jsonPointer: string } }
@@ -47,6 +48,7 @@ export interface RefreshSourceResult {
   problemCounts?: Record<string,number>;
   cacheQuota?: {usedBytes:number;requiredAdditionalBytes:number;limitBytes:number;reclaimedBytes:number};
   historyError?: string | null;
+  continuationPending?: boolean;
 }
 export interface RefreshDocumentTiming {
   phase?: 'official' | 'references';
@@ -54,7 +56,7 @@ export interface RefreshDocumentTiming {
   lockWaitMs: number;
   officialMs?: number;
   discoveryMs?: number;
-  sourceTimings?: {sourceId:string;elapsedMs:number}[];
+  sourceTimings?: {sourceId:string;elapsedMs:number;workerMs?:number;cachePrepareMs?:number;cacheWaitMs?:number;cacheWriteMs?:number}[];
 }
 export interface RefreshSourcesResult {
   sources: RefreshSourceResult[];

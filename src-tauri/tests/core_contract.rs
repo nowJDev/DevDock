@@ -4,8 +4,10 @@ use serde_json::json;
 use tempfile::tempdir;
 
 fn recent_at(value: &str) -> String {
-    static BASE: std::sync::OnceLock<chrono::DateTime<chrono::Utc>> = std::sync::OnceLock::new();
-    let base = *BASE.get_or_init(|| chrono::Utc::now() - chrono::Duration::seconds(2));
+    std::thread_local! {
+        static BASE: chrono::DateTime<chrono::Utc> = chrono::Utc::now() - chrono::Duration::seconds(2);
+    }
+    let base = BASE.with(|base| *base);
     let anchor = chrono::DateTime::parse_from_rfc3339("2026-11-17T10:00:00Z").unwrap();
     let original = chrono::DateTime::parse_from_rfc3339(value).unwrap();
     (base + original.signed_duration_since(anchor))

@@ -32,6 +32,7 @@ export interface RefreshResult {
  issues:string[];
  preview?:boolean;
  sourceWarnings?:RefreshSourceResult[];
+ sourceContinuations?:RefreshSourceResult[];
  retryIssues?:string[];
  reviewFailure?:{projectIds:string[];message:string};
 }
@@ -60,7 +61,7 @@ const problemLabels:Record<string,string>={
  denied:'읽기 권한 없음',invalidRoot:'폴더 경로 오류',io:'파일 또는 폴더를 읽지 못했습니다.',
  missingFile:'등록된 공식 원문을 찾을 수 없습니다.',invalidPath:'공식 원문 경로를 읽을 수 없습니다.',
  excludedFile:'공식 원문이 수집 범위에서 제외됐습니다.',configConflict:'문서 연결 설정이 변경됐습니다.',
- cacheQuota:'문서 캐시 용량 한도 초과',officialRecheck:'공식 원문 다시 확인 필요',
+ cacheQuota:'문서 캐시 용량 한도 초과',cacheWait:'문서 캐시 저장 대기',officialRecheck:'공식 원문 다시 확인 필요',
 };
 const byteFormat=new Intl.NumberFormat('ko-KR');
 function fileSize(bytes:number){
@@ -90,6 +91,7 @@ function SourceWarning({source,disabled,onRetry,onSettings}:{
  return <li><details className="refresh-source-warning">
   <summary className="warning-text">{name} {quota?problemLabels.cacheQuota:sourceStates[source.state]??'수집 확인 필요'}{related?` · 관련 프로젝트 ${related}개`:''}</summary>
   {source.reason&&<p>{source.reason}</p>}
+  {source.continuationPending&&<p>다음 확인에서 남은 참고 자료를 이어서 확인합니다.</p>}
   {quota&&<p>사용 {fileSize(quota.usedBytes)} · 추가 필요 {fileSize(quota.requiredAdditionalBytes)} · 한도 {fileSize(quota.limitBytes)} · 회수 {fileSize(quota.reclaimedBytes)}</p>}
   <div className="refresh-row-actions">
    <button type="button" className="subtle-button" disabled={disabled} onClick={()=>onRetry(source)} aria-label={name+' 소스 다시 확인'}>다시 확인</button>
@@ -155,6 +157,8 @@ export default function RefreshStatus({running,stages,result,onDismiss,onReview,
 }){
  const rows=result?.projects??[];
  const sourceWarnings=result?.sourceWarnings??[];
+ const warnedIds=new Set(sourceWarnings.map(source=>source.sourceId));
+ const continuations=result?.sourceContinuations?.filter(source=>!warnedIds.has(source.sourceId))??[];
  const reviewFailure=result?.reviewFailure;
  const issues=[...new Set([...(result?.issues??[]),...(result?.retryIssues??[])])];
  const synced=rows.filter(p=>p.updatedTasks||p.appliedDocuments).length;
@@ -172,7 +176,7 @@ export default function RefreshStatus({running,stages,result,onDismiss,onReview,
  const hasIssues=Boolean(failed||syncFailed||delayed||gitFailed||sourceWarnings.length||basisFailed||basisReview||issues.length||stepWarnings.length||reviewFailure);
  const delaySummary=allDelayed?delayed+'개 프로젝트':'확인 지연 '+delayed+'개';
  const counts=[synced&&'자동 반영 '+synced+'개 프로젝트',updated&&'수치 갱신 '+updated+'개',review&&'참고 자료 '+review+'개 프로젝트',syncFailed&&'자동 반영 실패 '+syncFailed+'개',basisFailed&&'공식 원문 확인 실패 '+basisFailed+'개 기준',basisReview&&'변경 검토 필요 '+basisReview+'개 기준',sourceWarnings.length&&'수집 확인 '+sourceWarnings.length+'개 소스',failed&&'읽기 실패 '+failed+'개',delayed&&delaySummary,gitFailed&&'Git 확인 필요 '+gitFailed+'개'].filter(Boolean);
- const heading=allDelayed?'원본 확인 지연':hasIssues?'일부 확인 필요':'확인 완료';
+ const heading=allDelayed?'원본 확인 지연':hasIssues?'일부 확인 필요':continuations.length?'참고 자료 이어서 확인':'확인 완료';
  const StatusIcon=running?Loader2:hasIssues?CircleAlert:Check;
  const processed=stages.filter(stage=>stage.status!=='waiting'&&stage.status!=='running').length;
  const progress=stages.length?`${processed}/${stages.length} 처리`:'';
@@ -193,6 +197,10 @@ export default function RefreshStatus({running,stages,result,onDismiss,onReview,
    <span className="warning-text">{reviewFailure.message}</span>
    <button type="button" className="subtle-button" disabled={disabled} onClick={()=>onRetryReview(reviewFailure.projectIds)}>참고 자료 목록 다시 조회</button>
   </div>}
+  {continuations.length>0&&<ul className="refresh-source-warnings" aria-label="이어서 확인할 참고 자료">
+   {continuations.map(source=><li key={source.sourceId}><button type="button" className="subtle-button"
+    disabled={disabled} onClick={()=>onRetrySource(source)}>{source.name??source.sourceId} 이어서 확인</button></li>)}
+  </ul>}
   {sourceWarnings.length>0&&<ul className="refresh-source-warnings" aria-label="문서 수집 상태">{sourceWarnings.map(source=><SourceWarning key={source.sourceId} source={source} disabled={disabled} onRetry={onRetrySource} onSettings={onSourceSettings}/>)}</ul>}
   {rows.length>0&&<ul className="refresh-results">{rows.map(row=><li key={row.projectId}>
    <strong>{row.name}</strong>

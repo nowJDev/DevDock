@@ -69,7 +69,12 @@ export default function DocumentSettings({api,projects,refreshVersion,editorRequ
   setBusy(true);
   setSourceError('');
   try{
-   const cfg=await api.upsertSource({...source,root:source.root.trim(),publishTargets:source.scope==='project'&&source.location==='nas'?source.publishTargets?.map(t=>({...t,path:t.path.trim()})):undefined},config.revision);
+   const draft={...source,root:source.root.trim()};
+   const original=config.sources.find(item=>item.sourceId===source.sourceId);
+   if(draft.root!==original?.root||draft.scope!=='global'||draft.location!=='local'||!draft.roles.includes('handover')){
+    delete draft.largeReferencePaths;
+   }
+   const cfg=await api.upsertSource({...draft,publishTargets:draft.scope==='project'&&draft.location==='nas'?draft.publishTargets?.map(t=>({...t,path:t.path.trim()})):undefined},config.revision);
    accept(cfg);
    setNotice('문서 폴더를 저장했습니다.');
    closeEditor();

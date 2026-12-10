@@ -984,3 +984,84 @@ fn an_automatic_scan_waits_for_a_live_cache_writer() {
         assert_eq!(scan.join().unwrap().unwrap()["sources"][0]["state"], "online");
     });
 }
+
+#[test]
+fn invalid_staged_payload_is_rejected_before_waiting_for_cache() {
+    let (temp, engine, _) = fixture();
+    let staging = temp.path().join("untrusted-stage");
+    fs::create_dir(&staging).unwrap();
+    let hash = scanner::sha256(b"correct");
+    fs::write(staging.join(&hash), b"corrupt").unwrap();
+    let lock = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(engine.data_dir().join("document-scan-cache.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let knowledge = engine.knowledge();
+    let revision = knowledge.get_document_config().unwrap()["revision"].clone();
+    let result = json!({
+        "revision":revision,
+        "sources":[{"sourceId":"s","state":"online","files":[{
+            "path":"handover.md","bytes":7,"sha256":hash
+        }]}]
+    });
+
+    let error = knowledge.ingest_scan_result(result, &staging).unwrap_err();
+
+    assert!(error.contains("scan hash mismatch"), "{error}");
+}
+
+#[test]
+fn phased_reference_refresh_saves_original_worker_result_after_cache_wait() {
+    let (_temp, engine, root) = fixture();
+    let source = Path::new(&root).join("handover.md");
+    fs::write(&source, "# Read from NAS").unwrap();
+    let lock = fs::File::options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(engine.data_dir().join("document-scan-cache.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (events, waiting) = std::sync::mpsc::channel();
+    let knowledge = engine
+        .knowledge()
+        .with_worker_executable(Path::new(env!("CARGO_BIN_EXE_devdock-cli")).to_path_buf())
+        .with_reference_cache_wait(move |source, active| {
+            let _ = events.send((source.to_owned(), active));
+        });
+
+    std::thread::scope(|scope| {
+        let refresh = scope.spawn(move || {
+            knowledge.execute_command(
+                json!({"command":"finish_project_refresh_references","sourceIds":["s"]}),
+                false,
+                false,
+            )
+        });
+        assert_eq!(
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ("s".into(), true)
+        );
+        fs::write(&source, "# Changed after scanning").unwrap();
+        drop(lock);
+        assert_eq!(
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap(),
+            ("s".into(), false)
+        );
+
+        let result = refresh.join().unwrap().unwrap();
+        assert_eq!(result["sources"][0]["state"], "online", "{result}");
+        let timing = &result["documentTimings"][0]["sourceTimings"][0];
+        assert!(timing["cacheWaitMs"].is_u64(), "{result}");
+        let knowledge = engine.knowledge();
+        let documents = knowledge.list_project_documents("p", 0).unwrap();
+        let version = documents["documents"][0]["versionId"].as_str().unwrap();
+        assert_eq!(
+            knowledge.read_document_version(version, 1, 1).unwrap()["text"],
+            "# Read from NAS"
+        );
+    });
+}

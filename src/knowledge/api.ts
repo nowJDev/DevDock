@@ -5,7 +5,7 @@ import type {AnalysisJob, DocumentConfigView, DocumentSource, DocumentVersion, I
 export interface SourceState { sourceId: string; state: string; checkedAt?: string; lastSuccessAt?: string; nextRetryAt?: string; errors?: string[]; publication?:{runId?:string;receiptState:string;fullAudit:false} }
 export interface KnowledgeApi {
   readonlyPreview?: boolean;
-  execute<T = Json>(command: string, args?: Record<string, unknown>): Promise<T>;
+  execute<T = Json>(command: string, args?: Record<string, unknown>, cacheWaitRequestId?: string): Promise<T>;
   config(): Promise<DocumentConfigView>;
   saveConfig(config: DocumentConfigView): Promise<DocumentConfigView>;
   upsertSource(source: DocumentSource, expectedRevision: number): Promise<DocumentConfigView>;
@@ -23,10 +23,10 @@ export interface KnowledgeApi {
 }
 export const knowledgeApi: KnowledgeApi = {
   get readonlyPreview() { return typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window); },
-  execute: async <T,>(command: string, args: Record<string, unknown> = {}): Promise<T> => {
+  execute: async <T,>(command: string, args: Record<string, unknown> = {}, cacheWaitRequestId?: string): Promise<T> => {
     const native = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
     if (!native && !knowledgeReadCommands.has(command)) throw new Error('읽기 전용 미리보기입니다. 변경은 DevDock 앱에서 진행해 주세요.');
-    return call<T>('knowledge_command', {operation: {...args, command}});
+    return call<T>('knowledge_command', {operation: {...args, command}, ...(cacheWaitRequestId?{cacheWaitRequestId}:{})});
   },
   config: () => knowledgeApi.execute('get_document_config'),
   saveConfig: config => knowledgeApi.execute('save_document_config', {config, expectedRevision: config.revision}),

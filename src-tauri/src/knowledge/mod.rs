@@ -33,20 +33,31 @@ pub(crate) fn err(e: impl std::fmt::Display) -> String {
 pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
+type ReferenceCacheWaitObserver = std::sync::Arc<dyn Fn(&str, bool) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct KnowledgeService {
     pub(crate) engine: Engine,
     worker: Option<std::path::PathBuf>,
+    reference_cache_wait: Option<ReferenceCacheWaitObserver>,
 }
 impl KnowledgeService {
     pub(crate) fn new(engine: Engine) -> Self {
         Self {
             engine,
             worker: None,
+            reference_cache_wait: None,
         }
     }
     pub fn with_worker_executable(mut self, path: std::path::PathBuf) -> Self {
         self.worker = Some(path);
+        self
+    }
+    pub fn with_reference_cache_wait(
+        mut self,
+        observer: impl Fn(&str, bool) + Send + Sync + 'static,
+    ) -> Self {
+        self.reference_cache_wait = Some(std::sync::Arc::new(observer));
         self
     }
     pub(crate) fn worker_executable(&self) -> Result<std::path::PathBuf> {

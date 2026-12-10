@@ -308,29 +308,91 @@ pub fn observe_status_stream(
     drop(_owner);
     let _ = reader.join();
 }
+#[derive(Debug)]
+enum ProxyFailure {
+    Spawn,
+    Pipe,
+    ConnectionRefused,
+    EndpointUnavailable,
+    Timeout,
+    Closed,
+    Handshake,
+    Query,
+}
+
+impl ProxyFailure {
+    fn diagnostic(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Spawn => ("proxy_spawn_failed", "Codex 프록시를 실행할 수 없습니다."),
+            Self::Pipe => ("proxy_pipe_unavailable", "Codex 프록시 입출력을 열 수 없습니다."),
+            Self::ConnectionRefused => (
+                "proxy_connection_refused",
+                "로컬 데몬 엔드포인트 연결이 거부되었습니다.",
+            ),
+            Self::EndpointUnavailable => (
+                "proxy_endpoint_unavailable",
+                "로컬 데몬 엔드포인트를 찾을 수 없습니다.",
+            ),
+            Self::Timeout => ("proxy_timeout", "데몬 상태 조회 응답 시간이 초과되었습니다."),
+            Self::Closed => ("proxy_closed", "Codex 프록시가 응답 없이 종료되었습니다."),
+            Self::Handshake => ("proxy_handshake_failed", "WebSocket 연결 협상에 실패했습니다."),
+            Self::Query => ("proxy_query_failed", "연결 후 데몬 상태 응답을 확인할 수 없습니다."),
+        }
+    }
+}
+
+fn proxy_stderr_failure(stderr: &mut impl Read) -> Option<ProxyFailure> {
+    let mut prefix = Vec::new();
+    let _ = stderr.take(8 * 1024).read_to_end(&mut prefix);
+    let message = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
+    if message.contains("connection refused") || message.contains("os error 10061") {
+        Some(ProxyFailure::ConnectionRefused)
+    } else if message.contains("no app-server daemon")
+        || message.contains("app-server daemon is not running")
+        || (message.contains("daemon")
+            && (message.contains("no such file or directory")
+                || message.contains("the system cannot find the file specified")))
+    {
+        Some(ProxyFailure::EndpointUnavailable)
+    } else {
+        None
+    }
+}
+
 fn wait_for_proxy(
-    rx: &mpsc::Receiver<Result<String, String>>,
+    rx: &mpsc::Receiver<Result<String, ProxyFailure>>,
     timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, ProxyFailure> {
     rx.recv_timeout(timeout)
-        .map_err(|_| "proxy timeout or closed".to_string())
-        .and_then(|r| r)
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => ProxyFailure::Timeout,
+            mpsc::RecvTimeoutError::Disconnected => ProxyFailure::Closed,
+        })?
 }
 pub fn observe(id: &str, cli: &Path, home: &Path) -> Value {
     let started = Instant::now();
-    let result = (|| -> Result<String, String> {
+    let result = (|| -> Result<String, ProxyFailure> {
+        use std::io::ErrorKind;
+        use tungstenite::{error::ProtocolError, Error, HandshakeError};
+
         let mut cmd = Command::new(cli);
         cmd.args(["app-server", "proxy"])
             .env("CODEX_HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
-        let (mut child, _owner) =
-            crate::child_process::spawn(&mut cmd).map_err(|_| "proxy spawn failed")?;
-        let input = child.stdin.take().ok_or("missing stdin")?;
-        let output = child.stdout.take().ok_or("missing stdout")?;
+        let (mut child, owner) =
+            crate::child_process::spawn(&mut cmd).map_err(|_| ProxyFailure::Spawn)?;
+        let input = child.stdin.take().ok_or(ProxyFailure::Pipe)?;
+        let output = child.stdout.take().ok_or(ProxyFailure::Pipe)?;
+        let mut stderr = child.stderr.take().ok_or(ProxyFailure::Pipe)?;
+        let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = diagnostic_tx.send(proxy_stderr_failure(&mut stderr));
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let result = tungstenite::client(
@@ -340,20 +402,48 @@ pub fn observe(id: &str, cli: &Path, home: &Path) -> Value {
                     stdout: output,
                 },
             )
-            .map_err(|_| "WebSocket handshake failed".to_string())
-            .and_then(|(mut ws, _)| query_websocket(&mut ws));
+            .map_err(|err| match err {
+                HandshakeError::Failure(Error::Io(err)) => match err.kind() {
+                    ErrorKind::ConnectionRefused => ProxyFailure::ConnectionRefused,
+                    ErrorKind::NotFound => ProxyFailure::EndpointUnavailable,
+                    ErrorKind::TimedOut => ProxyFailure::Timeout,
+                    ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::UnexpectedEof => ProxyFailure::Closed,
+                    _ => ProxyFailure::Handshake,
+                },
+                HandshakeError::Failure(
+                    Error::Protocol(ProtocolError::HandshakeIncomplete)
+                    | Error::ConnectionClosed
+                    | Error::AlreadyClosed,
+                ) => ProxyFailure::Closed,
+                _ => ProxyFailure::Handshake,
+            })
+            .and_then(|(mut ws, _)| query_websocket(&mut ws).map_err(|_| ProxyFailure::Query));
             let _ = tx.send(result);
         });
         let result = wait_for_proxy(&rx, Duration::from_secs(3));
         let _ = child.kill();
         let _ = child.wait();
+        drop(owner);
+        if matches!(&result, Err(ProxyFailure::Closed)) {
+            if let Ok(Some(diagnostic)) = diagnostic_rx.recv_timeout(Duration::from_millis(100)) {
+                return Err(diagnostic);
+            }
+        }
         result
     })();
     match result {
         Ok(activity) => {
             json!({"id":id,"observedAt":Local::now().to_rfc3339(),"transportState":if started.elapsed() > Duration::from_secs(2) {"slow"} else {"healthy"},"activityState":activity,"latencyMs":started.elapsed().as_millis() as u64,"reason":"읽기 전용 스냅샷과 지원되는 상태 알림"})
         }
-        Err(reason) => observation_from_error(id, &format!("프록시 상태 조회 불가: {reason}")),
+        Err(failure) => {
+            let (code, reason) = failure.diagnostic();
+            let mut observation = observation_from_error(id, &format!("프록시 상태 조회 불가: {reason}"));
+            observation["errorCode"] = code.into();
+            observation
+        }
     }
 }
 #[cfg(test)]
@@ -446,6 +536,53 @@ mod websocket_tests {
         let started = Instant::now();
         assert!(wait_for_proxy(&rx, Duration::from_millis(20)).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(any(windows, unix))]
+    fn fixture_proxy(directory: &Path, unix_body: &str, windows_body: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = directory.join("proxy.cmd");
+            let _ = unix_body;
+            std::fs::write(&path, format!("@echo off\r\n{windows_body}\r\n")).unwrap();
+            path
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = directory.join("proxy");
+            let _ = windows_body;
+            std::fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn proxy_refusal_is_reported_without_exposing_stderr() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = fixture_proxy(
+            home.path(),
+            "echo 'Error: connection refused (os error 10061) fixture-secret' >&2\nexit 1",
+            "echo Error: connection refused (os error 10061) fixture-secret 1>&2\r\nexit /b 1",
+        );
+        let result = observe("A", &cli, home.path());
+        assert_eq!(result["errorCode"], "proxy_connection_refused", "{result}");
+        assert!(!result.to_string().contains("fixture-secret"));
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn proxy_http_error_is_reported_as_handshake_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let cli = fixture_proxy(
+            home.path(),
+            "IFS= read -r request\nprintf 'HTTP/1.1 400 Bad Request\\r\\nContent-Length: 0\\r\\n\\r\\n'",
+            "set /p request=\r\necho HTTP/1.1 400 Bad Request\r\necho Content-Length: 0\r\necho.",
+        );
+        let result = observe("A", &cli, home.path());
+        assert_eq!(result["errorCode"], "proxy_handshake_failed", "{result}");
     }
 }
 

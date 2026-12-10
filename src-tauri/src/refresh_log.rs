@@ -58,11 +58,19 @@ pub struct RefreshDocumentTiming {
     pub source_timings: Vec<RefreshDocumentSourceTiming>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshDocumentSourceTiming {
     pub source_id: String,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_prepare_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_ms: Option<u64>,
 }
 
 #[derive(Serialize)]

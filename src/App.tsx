@@ -466,7 +466,25 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    const stage=await runStage('references',async()=>{
     let scan:RefreshSourcesResult|undefined;
     if(args){
-     scan=await knowledge.execute<RefreshSourcesResult>('finish_project_refresh_references',args);
+     const cacheWaitRequestId=crypto.randomUUID();
+     const waitingSources=new Set<string>();
+     let observing=true;
+     const unlisten=await api.subscribe('reference-cache-wait',value=>{
+      if(!observing||!isCurrent()||!value||typeof value!=='object')return;
+      const event=value as {requestId?:unknown;sourceId?:unknown;waiting?:unknown};
+      if(event.requestId!==cacheWaitRequestId||typeof event.sourceId!=='string'||typeof event.waiting!=='boolean')return;
+      const wasWaiting=waitingSources.size>0;
+      if(event.waiting)waitingSources.add(event.sourceId);else waitingSources.delete(event.sourceId);
+      const waiting=waitingSources.size>0;
+      if(wasWaiting!==waiting)updateStage('references','running',undefined,waiting?'참고 자료 저장 대기':undefined);
+     }).catch(()=>undefined);
+     try{
+      scan=await knowledge.execute<RefreshSourcesResult>('finish_project_refresh_references',args,cacheWaitRequestId);
+     }finally{
+      observing=false;
+      unlisten?.();
+      if(waitingSources.size>0)updateStage('references','running');
+     }
      report.runId??=scan.runId;
      recordSources(scan,'references');
     }
@@ -482,8 +500,15 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
       const allProjects=!projectId&&!selection;
       const warnings=new Map(allProjects?[]:old?.sourceWarnings?.map(source=>[source.sourceId,source]));
       const oldWarnings=new Map(warnings);
-      for(const source of scan.sources)warnings.delete(source.sourceId);
+      const continuations=new Map(allProjects?[]:old?.sourceContinuations?.map(source=>[source.sourceId,source]));
       const activeIds=new Set(currentProjects(roots).map(p=>p.id));
+      for(const source of scan.sources){
+       warnings.delete(source.sourceId);
+       continuations.delete(source.sourceId);
+       if(source.continuationPending&&(!source.projectIds.length||source.projectIds.some(id=>activeIds.has(id)))){
+        continuations.set(source.sourceId,source);
+       }
+      }
       for(const source of sourceWarnings){
        const retained=projectId&&source.scope==='global'?oldWarnings.get(source.sourceId)?.projectIds??[]:[];
        const related=[...new Set([...source.projectIds,...retained])].filter(id=>activeIds.has(id));
@@ -497,7 +522,8 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
         delayed:!row.issues.length&&errors.length>0&&errors.every(source=>source.state==='delayed')});
       }
       const messages=legacyFailures.filter(s=>!s.projectIds.length).map(sourceIssue);
-      return {...old,issues:old?.issues??[],projects:[...rows.values()],sourceWarnings:[...warnings.values()],retryIssues:messages};
+      return {...old,issues:old?.issues??[],projects:[...rows.values()],sourceWarnings:[...warnings.values()],
+       sourceContinuations:[...continuations.values()],retryIssues:messages};
      });
     }
     if(!projectIds.length)return failures.length?'일부 참고 자료를 확인하지 못했습니다.':undefined;
@@ -534,7 +560,8 @@ export default function App({api=defaultApi,knowledge=defaultKnowledge}:{api?:Ap
    if(referenceOnly){
     displayedRoots=refreshRoots(currentDashboard.current);
     const targets=selection.kind==='review'?selection.projectIds:
-     (refreshResult?.sourceWarnings??[]).filter(source=>selection.sourceIds.includes(source.sourceId)).flatMap(source=>source.projectIds);
+     [...(refreshResult?.sourceWarnings??[]),...(refreshResult?.sourceContinuations??[])]
+      .filter(source=>selection.sourceIds.includes(source.sourceId)).flatMap(source=>source.projectIds);
     await refreshReferences(displayedRoots,targets,selection.kind==='source'?{sourceIds:selection.sourceIds}:undefined);
     return;
    }

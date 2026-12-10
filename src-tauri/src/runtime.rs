@@ -350,13 +350,25 @@ pub mod desktop {
         app: AppHandle,
         s: State<'_, Runtime>,
         operation: Value,
+        cache_wait_request_id: Option<String>,
     ) -> Result<Value, String> {
         let r = s.inner().clone();
         let read_only = crate::knowledge::commands::read_only(&operation);
+        let request_id = cache_wait_request_id
+            .filter(|_| operation["command"] == "finish_project_refresh_references")
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok());
+        let events = app.clone();
         let value = blocking(move || {
-            r.engine
-                .knowledge()
-                .execute_command(operation, false, r.safe)
+            let mut knowledge = r.engine.knowledge();
+            if let Some(request_id) = request_id {
+                let request_id = request_id.to_string();
+                knowledge = knowledge.with_reference_cache_wait(move |source_id, waiting| {
+                    let _ = events.emit("reference-cache-wait", json!({
+                        "requestId":request_id, "sourceId":source_id, "waiting":waiting
+                    }));
+                });
+            }
+            knowledge.execute_command(operation, false, r.safe)
         })
         .await?;
         if !read_only {

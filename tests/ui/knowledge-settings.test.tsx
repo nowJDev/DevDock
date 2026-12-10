@@ -26,6 +26,25 @@ describe('문서 연결 설정',()=>{
  it('source_save_preserves_pending_interval_edit',async()=>{
   const f=knowledgeFixture(),user=userEvent.setup();render(<DocumentSettings api={f.api} projects={sampleProjects} refreshVersion={0}/>);const interval=await screen.findByLabelText('NAS 자료 최신성 기준 (초)');await user.clear(interval);await user.type(interval,'60');await user.click(screen.getByRole('button',{name:'문서 폴더 추가'}));await user.type(screen.getByLabelText('문서 폴더 경로'),'C:/문서');await user.click(screen.getByRole('button',{name:'문서 폴더 저장'}));await waitFor(()=>expect(screen.queryByLabelText('문서 폴더 경로')).not.toBeInTheDocument());expect(interval).toHaveValue(60);
  });
+ it('keeps large reference paths only when editing the same source root',async()=>{
+  const f=knowledgeFixture(),user=userEvent.setup();
+  const source={sourceId:'handover',scope:'global' as const,location:'local' as const,root:'C:/handovers',
+   roles:['handover'],enabled:true,largeReferencePaths:['metadata/inventory.json']};
+  f.setConfig({revision:1,nasIntervalSec:30,localIntervalSec:5,sources:[source]});
+  render(<DocumentSettings api={f.api} projects={sampleProjects} refreshVersion={0}/>);
+  await user.click(await screen.findByRole('button',{name:'문서 연결 수정'}));
+  await user.click(screen.getByRole('button',{name:'문서 폴더 저장'}));
+  await waitFor(()=>expect(screen.queryByLabelText('문서 폴더 경로')).not.toBeInTheDocument());
+  expect(f.getConfig().sources[0]).toEqual(expect.objectContaining({largeReferencePaths:['metadata/inventory.json']}));
+  await user.click(screen.getByRole('button',{name:'문서 연결 수정'}));
+  const root=screen.getByLabelText('문서 폴더 경로');
+  await user.clear(root);
+  await user.type(root,'C:/other');
+  await user.click(screen.getByRole('button',{name:'문서 폴더 저장'}));
+  await waitFor(()=>expect(screen.queryByLabelText('문서 폴더 경로')).not.toBeInTheDocument());
+  expect(f.getConfig().sources[0]).not.toHaveProperty('largeReferencePaths');
+ });
+
  it('settings_registers_multiple_nas_roots',async()=>{
   const f=knowledgeFixture();const user=userEvent.setup();render(<DocumentSettings api={f.api} projects={sampleProjects} refreshVersion={0}/>);
   for(const root of ['\\\\server\\문서\\첫째','\\\\server\\문서\\둘째']){

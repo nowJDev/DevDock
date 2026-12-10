@@ -3,6 +3,7 @@ use super::{err, now, official_observations, KnowledgeService, Result};
 use super::refresh_run::ReferencePlan;
 use crate::refresh_log::{RefreshDocumentSourceTiming, RefreshDocumentTiming};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,12 +24,14 @@ const CACHE_QUOTA: &str = "document_cache_quota; retained evidence preserved";
 const MAX_DEPTH: usize = 8;
 const MAX_ENTRIES: usize = 5000;
 const LOCAL_SHARED_HANDOVER_MAX_ENTRIES: usize = 6000;
+const REFERENCE_AUDIT_INTERVAL: chrono::Duration = chrono::Duration::days(1);
 const MAX_PROBLEMS: usize = 100;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 const OFFICIAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const SCAN_BUSY: &str = "scan already running";
+const CACHE_WAIT: &str = "document_cache_wait";
 const REFRESH_DELAYED: &str = "document_refresh_delayed";
 
 #[derive(Clone, Copy)]
@@ -216,6 +219,15 @@ fn source_file_limit(relative: &str, source: &Value) -> u64 {
     if is_shared_handover(source) && name.eq_ignore_ascii_case("browser-proof.json") {
         return MAX_EXTENDED_FILE;
     }
+    if is_local_shared_handover(source)
+        && source["largeReferencePaths"].as_array().is_some_and(|paths| {
+            paths.iter().filter_map(Value::as_str).any(|path| {
+                relative.eq_ignore_ascii_case(&path.replace('\\', "/"))
+            })
+        })
+    {
+        return MAX_EXTENDED_FILE;
+    }
     if source["scope"] == "project"
         && source["projectId"].as_str().is_some_and(|id| !id.is_empty())
         && name == "delivery-tasks.json"
@@ -237,17 +249,21 @@ fn file_limit_error(path: &str, size: u64, limit: u64) -> String {
     format!("{path}: file limit ({size} bytes, limit {limit} bytes)")
 }
 
-fn read_bounded(file: fs::File, limit: u64) -> std::io::Result<Vec<u8>> {
+fn read_bounded(file: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
 fn read_verified_cache(path: &Path, size: u64, hash: &str) -> Result<String> {
+    let file = fs::File::open(path).map_err(err)?;
+    read_verified_cache_file(&file, size, hash)
+}
+
+fn read_verified_cache_file(file: &fs::File, size: u64, hash: &str) -> Result<String> {
     if size > MAX_EXTENDED_FILE {
         return Err("document cache byte limit".into());
     }
-    let file = fs::File::open(path).map_err(err)?;
     if file.metadata().map_err(err)?.len() != size {
         return Err("document cache length mismatch".into());
     }
@@ -259,6 +275,61 @@ fn read_verified_cache(path: &Path, size: u64, hash: &str) -> Result<String> {
         return Err("document cache hash mismatch".into());
     }
     String::from_utf8(bytes).map_err(err)
+}
+
+#[cfg(windows)]
+type CacheStamp = (u64, [u8; 16], i64, i64);
+#[cfg(unix)]
+type CacheStamp = (u64, u64, i64, i64, i64, i64);
+#[cfg(not(any(windows, unix)))]
+type CacheStamp = ();
+
+#[cfg(windows)]
+fn cache_stamp(file: &fs::File) -> Option<CacheStamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+    };
+    let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    let mut times = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    // OS가 같은 열린 핸들의 파일 ID와 변경 시각을 채운 경우만 재검증에 사용한다.
+    unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(), FileIdInfo, id.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        ) == 0 || GetFileInformationByHandleEx(
+            file.as_raw_handle(), FileBasicInfo, times.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) == 0 {
+            return None;
+        }
+        let id = id.assume_init();
+        let times = times.assume_init();
+        Some((id.VolumeSerialNumber, id.FileId.Identifier, times.LastWriteTime, times.ChangeTime))
+    }
+}
+
+#[cfg(unix)]
+fn cache_stamp(file: &fs::File) -> Option<CacheStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn cache_stamp(_: &fs::File) -> Option<CacheStamp> {
+    None
+}
+
+struct PreparedDocument<'a> {
+    source_id: &'a str,
+    source: &'a Value,
+    file: Value,
+    target: PathBuf,
+    size: u64,
+    cache_stamp: Option<CacheStamp>,
+    owner: Option<String>,
+    kind: &'static str,
 }
 
 fn modified(meta: &fs::Metadata) -> String {
@@ -279,7 +350,7 @@ fn is_redirected(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct ScanProblems {
     count: usize,
     by_code: BTreeMap<String, usize>,
@@ -330,6 +401,24 @@ impl ScanProblems {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferencePage {
+    id: String,
+    revision: i64,
+    protected: String,
+    rehash: bool,
+    after: Option<String>,
+    problems: ScanProblems,
+}
+
+#[derive(Default)]
+struct ReferenceWalk {
+    after: Option<String>,
+    visited: Option<String>,
+    next_after: Option<String>,
+}
+
 struct Walker<'a> {
     root: &'a Path,
     stage: &'a Path,
@@ -344,6 +433,7 @@ struct Walker<'a> {
     discovery_entry_limit: usize,
     force: bool,
     known: &'a Value,
+    reference_walk: Option<ReferenceWalk>,
 }
 
 impl Walker<'_> {
@@ -442,8 +532,29 @@ impl Walker<'_> {
                 return;
             }
         };
+        if self.reference_walk.is_some() {
+            // Component ordering keeps a subtree contiguous even when a sibling
+            // has a name starting with the same characters.
+            let mut entries: Vec<_> = listing.collect();
+            entries.sort_by_cached_key(|entry| {
+                entry.as_ref().ok().map(|item| item.file_name().to_string_lossy().into_owned())
+            });
+            self.walk_entries(entries.into_iter(), &directory, depth);
+        } else {
+            self.walk_entries(listing, &directory, depth);
+        }
+    }
+
+    fn walk_entries(
+        &mut self,
+        listing: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+        directory: &str,
+        depth: usize,
+    ) {
         for item in listing {
-            if self.entries > self.discovery_entry_limit {
+            if self.entries > self.discovery_entry_limit
+                || self.reference_walk.as_ref().is_some_and(|page| page.next_after.is_some())
+            {
                 return;
             }
             let item = match item {
@@ -462,6 +573,14 @@ impl Walker<'_> {
             if excluded(relative, self.source) || !in_include_scope(&rel, self.source, true) {
                 continue;
             }
+            let cursor = self.reference_walk.as_ref().and_then(|page| page.after.as_deref());
+            let skip_consumed = cursor.is_some_and(|after| rel.split('/').cmp(after.split('/')).is_le());
+            let contains_cursor = cursor.is_some_and(|after| {
+                after == rel || after.strip_prefix(&rel).is_some_and(|rest| rest.starts_with('/'))
+            });
+            if skip_consumed && !contains_cursor {
+                continue;
+            }
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(error) => {
@@ -473,6 +592,12 @@ impl Walker<'_> {
                 continue;
             }
             let directory_entry = meta.is_dir();
+            if skip_consumed {
+                if directory_entry {
+                    self.walk(&path, depth + 1);
+                }
+                continue;
+            }
             if !directory_entry
                 && (!meta.is_file()
                     || !eligible_document(relative, &rel, self.source)
@@ -480,10 +605,27 @@ impl Walker<'_> {
             {
                 continue;
             }
+            if let Some(page) = &self.reference_walk {
+                let needs_next_page = self.entries == self.discovery_entry_limit
+                    || (!directory_entry
+                        && meta.len() <= source_file_limit(&rel, self.source)
+                        && meta.len() > self.discovery_byte_limit - self.bytes
+                        && !self.reuses_reference_metadata(&rel, &meta, &modified(&meta)));
+                if needs_next_page {
+                    let next = page.visited.clone();
+                    if let Some(page) = &mut self.reference_walk {
+                        page.next_after = next;
+                    }
+                    return;
+                }
+            }
             self.entries += 1;
             if self.entries > self.discovery_entry_limit {
-                self.problems.add("entryLimit", &directory, "entry limit".into(), false);
+                self.problems.add("entryLimit", directory, "entry limit".into(), false);
                 return;
+            }
+            if let Some(page) = &mut self.reference_walk {
+                page.visited = Some(rel.clone());
             }
             if directory_entry {
                 self.walk(&path, depth + 1);
@@ -491,6 +633,14 @@ impl Walker<'_> {
                 self.files.push(file);
             }
         }
+    }
+
+    fn reuses_reference_metadata(&self, relative: &str, meta: &fs::Metadata, mtime: &str) -> bool {
+        !self.force
+            && !mtime.is_empty()
+            && self.known[relative]["bytes"] == meta.len()
+            && self.known[relative]["mtime"] == mtime
+            && self.known[relative]["sha256"].is_string()
     }
 
     fn check_official_path(&mut self, relative: &str) -> Result<()> {
@@ -534,10 +684,7 @@ impl Walker<'_> {
             return None;
         }
         let mtime = modified(meta);
-        if !official && !self.force
-            && self.known[relative]["bytes"] == meta.len()
-            && self.known[relative]["mtime"] == mtime
-        {
+        if !official && self.reuses_reference_metadata(relative, meta, &mtime) {
             return Some(json!({"path":relative,"unchanged":true,"sha256":self.known[relative]["sha256"],"bytes":meta.len(),"mtime":mtime}));
         }
         let byte_limit = if official { MAX_SCAN } else { self.discovery_byte_limit };
@@ -616,6 +763,11 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
             continue;
         }
         let known = &request["known"][source_id];
+        let mut page: Option<ReferencePage> = request.get("referencePage")
+            .filter(|value| value.is_object()).cloned().map(serde_json::from_value).transpose().map_err(err)?;
+        if let Some(after) = page.as_ref().and_then(|page| page.after.as_deref()) {
+            relative_path(after)?;
+        }
         let (discovery_byte_limit, discovery_entry_limit) = discovery_limits(source);
         let mut w = Walker {
             root,
@@ -625,12 +777,16 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
             files: vec![],
             official_files: vec![],
             official_paths: HashSet::new(),
-            problems: ScanProblems::default(),
+            problems: page.as_ref().map(|page| page.problems.clone()).unwrap_or_default(),
             entries: 0,
             bytes: 0,
             discovery_byte_limit,
             discovery_entry_limit,
             force: request["force"] == true,
+            reference_walk: page.as_ref().map(|page| ReferenceWalk {
+                after: page.after.clone(),
+                ..ReferenceWalk::default()
+            }),
         };
         if let Some(official_paths) = request["officialPaths"][source_id].as_array() {
             if request["referencesOnly"] == true {
@@ -654,7 +810,13 @@ pub fn run_scan_worker(request_path: &Path) -> Result<()> {
         } else {
             Value::Null
         };
-        sources.push(w.report(source_id, publication));
+        let mut report = w.report(source_id, publication);
+        if let Some(page) = &mut page {
+            page.after = w.reference_walk.and_then(|walk| walk.next_after);
+            page.problems = w.problems;
+            report["referencePage"] = serde_json::to_value(page).map_err(err)?;
+        }
+        sources.push(report);
     }
     write_json(
         &stage.join("result.json"),
@@ -774,6 +936,7 @@ fn remove_unreferenced_blobs(
 }
 
 fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> Value {
+    let continuation_pending = result.as_ref().is_ok_and(|value| value["referencePage"]["after"].is_string());
     let history_error = result.as_ref().ok().and_then(|value| value["historyError"].as_str()).map(str::to_owned);
     let (state, detail, problems, problem_count, problem_counts, checked_at) = match result {
         Ok(value) => {
@@ -792,7 +955,7 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
             )
         }
         Err(error) => (
-            if error == SCAN_BUSY || error == REFRESH_DELAYED { "delayed" } else { "error" }.into(),
+            if matches!(error.as_str(), SCAN_BUSY | REFRESH_DELAYED | CACHE_WAIT) { "delayed" } else { "error" }.into(),
             Some(error), Value::Null, None, Value::Null, Value::Null,
         ),
     };
@@ -806,6 +969,7 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
         "invalidRoot" => Some("문서 폴더 경로를 확인해 주세요."),
         "partial" => Some("일부 문서를 읽지 못했습니다."),
         "timeout" => Some("문서 읽기 제한 시간을 초과했습니다."),
+        "delayed" if detail.as_deref() == Some(CACHE_WAIT) => Some("문서 캐시에 저장할 차례를 기다리고 있습니다."),
         "delayed" if detail.as_deref() == Some(SCAN_BUSY) => Some("다른 문서 확인 작업이 진행 중입니다."),
         "delayed" => Some("이번 새로고침의 전체 확인 시간 안에 이 원본을 읽지 못했습니다."),
         _ if detail.as_deref() == Some("scan_config_conflict") => {
@@ -821,6 +985,9 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
         "state":state,
         "projectIds":projects
     });
+    if continuation_pending {
+        report["continuationPending"] = json!(true);
+    }
     if let Some(name) = source["root"].as_str().and_then(|root| Path::new(root).file_name()).and_then(|name| name.to_str()) {
         report["name"] = if is_shared_handover(source) {
             json!(format!("공용 인수인계 ({name})"))
@@ -837,6 +1004,7 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
             "denied" => "accessDenied",
             "invalidRoot" => "invalidRoot",
             "timeout" => "timeout",
+            "delayed" if detail.as_deref() == Some(CACHE_WAIT) => "cacheWait",
             "delayed" => "delayed",
             _ if detail.as_deref() == Some("scan_config_conflict") => "configConflict",
             _ => "io",
@@ -869,6 +1037,36 @@ fn refresh_report(source: &Value, projects: &[&str], result: Result<Value>) -> V
 }
 
 impl KnowledgeService {
+    fn reference_page(&self, id: &str, run: &ScanRun<'_>, paths: &[String]) -> Result<ReferencePage> {
+        let revision = run.revision.as_i64().ok_or("invalid document config revision")?;
+        let mut protected: Vec<_> = paths.iter().map(|path| path.to_lowercase()).collect();
+        protected.sort_unstable();
+        protected.dedup();
+        let protected = sha256(&serde_json::to_vec(&protected).map_err(err)?);
+        let previous: Option<String> = self.db()?.query_row(
+            "SELECT payload FROM document_scan_state WHERE source_id=?1",
+            [id], |row| row.get(0),
+        ).optional().map_err(err)?;
+        let state: Value = previous.as_deref().map(serde_json::from_str).transpose().map_err(err)?
+            .unwrap_or(Value::Null);
+        if let Ok(page) = serde_json::from_value::<ReferencePage>(state["referencePage"].clone()) {
+            if page.revision == revision && page.protected == protected && page.after.is_some() {
+                return Ok(page);
+            }
+        }
+        let rehash = state["lastReferenceAuditAt"].as_str()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .is_some_and(|at| chrono::Utc::now().signed_duration_since(at) >= REFERENCE_AUDIT_INTERVAL);
+        Ok(ReferencePage {
+            id: Uuid::new_v4().to_string(),
+            revision,
+            protected,
+            rehash,
+            after: None,
+            problems: ScanProblems::default(),
+        })
+    }
+
     pub fn list_unlinked_documents(&self, page: u32) -> Result<Value> {
         let c = self.db()?;
         let mut q=c.prepare("SELECT v.version_id,v.document_id,d.source_id,json_extract(v.payload,'$.path'),v.sha256,v.bytes,v.captured_at,v.kind FROM document_versions v JOIN documents d USING(document_id) JOIN document_sources s USING(source_id) WHERE json_extract(s.payload,'$.scope')='global' AND json_extract(s.payload,'$.archived') IS NOT 1 AND v.sha256=json_extract(d.payload,'$.sha256') AND NOT EXISTS(SELECT 1 FROM document_project_links l WHERE l.document_id=d.document_id AND l.review_state='accepted') ORDER BY v.captured_at DESC LIMIT 100 OFFSET ?1").map_err(err)?;
@@ -1181,7 +1379,7 @@ impl KnowledgeService {
             id: &job,
             revision: &cfg["revision"],
             executable: &executable,
-            force: true,
+            force: phase != RefreshPhase::References,
             worker_timeout: WORKER_TIMEOUT,
             deadline: Some(deadline),
             official_only,
@@ -1338,11 +1536,30 @@ impl KnowledgeService {
                 let id = source["sourceId"].as_str().unwrap_or_default();
                 let protected = required_paths.get(id).map_or(&[][..], Vec::as_slice);
                 let source_started = Instant::now();
-                let outcome = self.scan_source(source, run, protected, None);
-                timing.source_timings.push(RefreshDocumentSourceTiming {
+                let mut source_timing = RefreshDocumentSourceTiming {
                     source_id: id.to_owned(),
-                    elapsed_ms: source_started.elapsed().as_millis() as u64,
-                });
+                    ..Default::default()
+                };
+                let outcome = loop {
+                    let mut page_timing = RefreshDocumentSourceTiming::default();
+                    let page = self.scan_source_with_timing(source, run, protected, None, Some(&mut page_timing));
+                    for (total, elapsed) in [
+                        (&mut source_timing.worker_ms, page_timing.worker_ms),
+                        (&mut source_timing.cache_prepare_ms, page_timing.cache_prepare_ms),
+                        (&mut source_timing.cache_wait_ms, page_timing.cache_wait_ms),
+                        (&mut source_timing.cache_write_ms, page_timing.cache_write_ms),
+                    ] {
+                        if let Some(elapsed) = elapsed {
+                            *total = Some(total.unwrap_or(0_u64).saturating_add(elapsed));
+                        }
+                    }
+                    let pending = page.as_ref().is_ok_and(|value| value["referencePage"]["after"].is_string());
+                    if !pending || run.timeout().map_or(true, |remaining| remaining < run.worker_timeout) {
+                        break page;
+                    }
+                };
+                source_timing.elapsed_ms = source_started.elapsed().as_millis() as u64;
+                timing.source_timings.push(source_timing);
                 refresh_report(source, projects, outcome)
             }).collect();
             timing.discovery_ms = Some(started.elapsed().as_millis() as u64);
@@ -1361,6 +1578,7 @@ impl KnowledgeService {
                     timing.source_timings.push(RefreshDocumentSourceTiming {
                         source_id: id.to_owned(),
                         elapsed_ms: source_started.elapsed().as_millis() as u64,
+                        ..Default::default()
                     });
                 }
             }
@@ -1420,6 +1638,17 @@ impl KnowledgeService {
         required_paths: &[String],
         discovery_seed: Option<&Value>,
     ) -> Result<Value> {
+        self.scan_source_with_timing(source, run, required_paths, discovery_seed, None)
+    }
+
+    fn scan_source_with_timing(
+        &self,
+        source: &Value,
+        run: &ScanRun<'_>,
+        required_paths: &[String],
+        discovery_seed: Option<&Value>,
+        mut timing: Option<&mut RefreshDocumentSourceTiming>,
+    ) -> Result<Value> {
         run.timeout()?;
         let id = source["sourceId"].as_str().ok_or("missing source")?;
         let stage = self
@@ -1429,13 +1658,17 @@ impl KnowledgeService {
             .join(Uuid::new_v4().to_string());
         fs::create_dir_all(&stage).map_err(err)?;
         let _cleanup = ScanStage(stage.clone());
-        let rehash = run.force
-            || self.source_states()?["sources"]
+        let page = run.references_only.then(|| self.reference_page(id, run, required_paths)).transpose()?;
+        let rehash = if let Some(page) = &page {
+            page.rehash
+        } else {
+            run.force || self.source_states()?["sources"]
                 .as_array()
                 .and_then(|sources| sources.iter().find(|state| state["sourceId"] == id))
                 .and_then(|last| last["lastHashAt"].as_str())
                 .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                .is_none_or(|at| chrono::Utc::now().signed_duration_since(at).num_seconds() >= 300);
+                .is_none_or(|at| chrono::Utc::now().signed_duration_since(at).num_seconds() >= 300)
+        };
         let mut known = json!({});
         if !rehash {
             let c = self.db()?;
@@ -1448,6 +1681,17 @@ impl KnowledgeService {
             for row in rows {
                 let (path, text) = row.map_err(err)?;
                 let value: Value = serde_json::from_str(&text).map_err(err)?;
+                if page.is_some() {
+                    let Some(hash) = value["sha256"].as_str().filter(|hash| {
+                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) else { continue };
+                    let target = self.engine.data_dir().join("document-cache").join(hash);
+                    if !fs::symlink_metadata(&target).is_ok_and(|meta| {
+                        meta.is_file() && !is_redirected(&meta) && value["bytes"] == meta.len()
+                    }) {
+                        continue;
+                    }
+                }
                 let key = value["path"].as_str().unwrap_or(&path).to_owned();
                 known[id][key] = value;
             }
@@ -1479,13 +1723,17 @@ impl KnowledgeService {
             "jobId":run.id, "revision":run.revision, "sources":[source], "known":known,
             "force":rehash, "officialOnly":run.official_only, "officialPaths":{ (id):required_paths },
             "officialSeed":discovery_seed, "referencesOnly":run.references_only,
-            "officialMetadata":official_metadata
+            "officialMetadata":official_metadata, "referencePage":page
         });
         let request_path = stage.join("request.json");
         write_json(&request_path, &request)?;
         let mut command = Command::new(run.executable);
         command.arg("--document-scan-worker").arg(request_path);
+        let worker_started = Instant::now();
         let worker_result = run_bounded(command, run.timeout()?);
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.worker_ms = Some(worker_started.elapsed().as_millis() as u64);
+        }
         let cache_deadline = Some(run.deadline.unwrap_or_else(|| Instant::now() + LOCK_WAIT));
         if let Err(error) = worker_result {
             let state = if error == "document_worker_timeout" {
@@ -1501,10 +1749,12 @@ impl KnowledgeService {
         if !Self::matches_scan(&result, id, run) {
             return Err("scan job mismatch".into());
         }
-        if let Err(error) = self.ingest_scan_result_before(&result, &stage, cache_deadline, Some(ScanIngest {
-            run, required_paths, rehashed: rehash, discovery_seed,
-        })) {
-            if error != "scan_config_conflict" && error != SCAN_BUSY {
+        if let Err(error) = self.ingest_scan_result_before(
+            &result, &stage, cache_deadline,
+            Some(ScanIngest { run, required_paths, rehashed: rehash, discovery_seed }),
+            timing,
+        ) {
+            if !matches!(error.as_str(), "scan_config_conflict" | SCAN_BUSY | CACHE_WAIT) {
                 self.record_scan_failure(
                     id, run, &json!({"state":"error","error":error,"checkedAt":now()}), discovery_seed.is_some(), required_paths,
                 )?;
@@ -1528,7 +1778,7 @@ impl KnowledgeService {
     }
 
     pub fn ingest_scan_result(&self, v: Value, stage: &Path) -> Result<Value> {
-        self.ingest_scan_result_before(&v, stage, None, None)?;
+        self.ingest_scan_result_before(&v, stage, None, None, None)?;
         self.record_observed_progress()?;
         Ok(v)
     }
@@ -1539,23 +1789,21 @@ impl KnowledgeService {
         stage: &Path,
         deadline: Option<Instant>,
         observation: Option<ScanIngest<'_, '_>>,
+        mut timing: Option<&mut RefreshDocumentSourceTiming>,
     ) -> Result<()> {
+        let preparation_started = Instant::now();
         let cfg = self.get_document_config()?;
         if v["revision"] != cfg["revision"] {
             return Err("scan_config_conflict".into());
         }
-        let _cache_lock = match deadline {
-            Some(deadline) => wait_for_lock(self.engine.data_dir(), "cache", deadline),
-            None => acquire(self.engine.data_dir(), "cache"),
-        }?;
         let cache = self.engine.data_dir().join("document-cache");
-        fs::create_dir_all(&cache).map_err(err)?;
-        let metadata = fs::symlink_metadata(&cache).map_err(err)?;
-        if !metadata.is_dir() || is_redirected(&metadata) {
-            return Err("invalid document cache directory".into());
-        }
-        let mut pending_blobs = BTreeMap::new();
+        // 캐시에 게시하기 전까지 검증한 파일은 이 실행만 쓰는 작업 폴더에 둔다.
+        let publication = ScanStage(
+            self.engine.data_dir().join("document-staging").join(Uuid::new_v4().to_string()),
+        );
+        let mut staged_blobs = HashSet::new();
         let mut prepared = vec![];
+        let mut registry: Option<Value> = None;
         let mut checked_paths = Vec::new();
         let mut seen = HashSet::new();
         let mut staged_sizes = HashMap::new();
@@ -1637,13 +1885,26 @@ impl KnowledgeService {
                     }
                 }
                 let target = cache.join(hash);
-                let cached = match fs::symlink_metadata(&target) {
-                    Ok(meta) if meta.is_file() && !is_redirected(&meta) => true,
-                    Ok(_) => return Err("invalid document cache file".into()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(err(error)),
-                };
-                if f["unchanged"] != true {
+                let (body, verified_stamp) = if f["unchanged"] == true {
+                    let meta = fs::symlink_metadata(&target).map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::NotFound {
+                            "unchanged cache missing".into()
+                        } else {
+                            err(error)
+                        }
+                    })?;
+                    if !meta.is_file() || is_redirected(&meta) {
+                        return Err("invalid document cache file".into());
+                    }
+                    let cached = fs::File::open(&target).map_err(err)?;
+                    let stamp = cache_stamp(&cached);
+                    let body = read_verified_cache_file(&cached, size, hash)
+                        .map_err(|error| format!("{path}: {error}"))?;
+                    if cache_stamp(&cached) != stamp {
+                        return Err(format!("{path}: document cache changed during verification"));
+                    }
+                    (body, stamp)
+                } else {
                     let file = fs::File::open(stage.join(hash)).map_err(err)?;
                     let actual = file.metadata().map_err(err)?.len();
                     if actual > limit {
@@ -1669,24 +1930,109 @@ impl KnowledgeService {
                     if sha256(&bytes) != hash {
                         return Err(format!("{path}: scan hash mismatch"));
                     }
-                    if std::str::from_utf8(&bytes).is_err() {
-                        return Err(format!("{path}: invalid UTF-8"));
-                    }
+                    let body = String::from_utf8(bytes).map_err(|_| format!("{path}: invalid UTF-8"))?;
                     *source_bytes += read_size;
-                    if !cached {
-                        pending_blobs.insert(hash, read_size);
+                    if staged_blobs.insert(hash) {
+                        fs::create_dir_all(&publication.0).map_err(err)?;
+                        let mut pending = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(publication.0.join(hash))
+                            .map_err(err)?;
+                        pending.write_all(body.as_bytes()).and_then(|_| pending.sync_all()).map_err(err)?;
                     }
-                } else if !cached {
-                    return Err("unchanged cache missing".into());
-                }
+                    (body, None)
+                };
+                let owner = if source["scope"] == "global" {
+                    if registry.is_none() {
+                        registry = Some(self.engine.registry()?);
+                    }
+                    let projects = registry.as_ref().unwrap()["projects"].as_array().unwrap();
+                    let full = Path::new(source["root"].as_str().ok_or("source root missing")?).join(parsed_path);
+                    let matches = super::parser::match_projects(&full.to_string_lossy(), &body, projects);
+                    if matches.len() == 1 { matches.into_iter().next() } else { None }
+                } else {
+                    None
+                };
+                let kind = if super::publish_files::generated(&body) {
+                    "generatedPublication"
+                } else if path.ends_with(".json") {
+                    "structured"
+                } else if path.to_lowercase().contains("handover") {
+                    "handover"
+                } else {
+                    "document"
+                };
                 let mut record = f.clone();
-                if !observation.as_ref().is_some_and(|scan| scan.run.official_only) {
+                if s["referencePage"]["id"].is_string() {
+                    record["referencePageId"] = s["referencePage"]["id"].clone();
+                } else if !observation.as_ref().is_some_and(|scan| scan.run.official_only) {
                     record["lastSeenAt"] = s["checkedAt"].clone();
                 }
-                prepared.push((sid, source, record, target, size));
+                prepared.push(PreparedDocument {
+                    source_id: sid, source, file: record, target, size, cache_stamp: verified_stamp, owner, kind,
+                });
             }
             if !reported.is_empty() {
                 return Err("official observation missing staged file".into());
+            }
+        }
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.cache_prepare_ms = Some(preparation_started.elapsed().as_millis() as u64);
+        }
+        let reference_source = observation.as_ref().filter(|scan| scan.run.references_only)
+            .and_then(|_| v["sources"][0]["sourceId"].as_str());
+        // 참고 자료의 저장 대기는 원본 탐색 제한 시간과 독립적으로 한 번만 기다린다.
+        let deadline = reference_source.map(|_| Instant::now() + REFRESH_TIMEOUT).or(deadline);
+        let observer = reference_source.zip(self.reference_cache_wait.as_deref());
+        let wait_started = Instant::now();
+        let cache_lock = match (acquire(self.engine.data_dir(), "cache"), deadline) {
+            (Err(error), Some(deadline)) if error == SCAN_BUSY => {
+                if let Some((source, notify)) = observer {
+                    notify(source, true);
+                }
+                let result = wait_for_lock(self.engine.data_dir(), "cache", deadline);
+                if let Some((source, notify)) = observer {
+                    notify(source, false);
+                }
+                result.map_err(|error| {
+                    if reference_source.is_some() && error == SCAN_BUSY { CACHE_WAIT.into() } else { error }
+                })
+            }
+            (result, _) => result,
+        };
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.cache_wait_ms = Some(wait_started.elapsed().as_millis() as u64);
+        }
+        let _cache_lock = cache_lock?;
+        let write_started = Instant::now();
+        if self.get_document_config()?["revision"] != v["revision"] {
+            return Err("scan_config_conflict".into());
+        }
+        if let Some(registry) = &registry {
+            if self.engine.registry()?["revision"] != registry["revision"] {
+                return Err("scan_config_conflict".into());
+            }
+        }
+
+        fs::create_dir_all(&cache).map_err(err)?;
+        let metadata = fs::symlink_metadata(&cache).map_err(err)?;
+        if !metadata.is_dir() || is_redirected(&metadata) {
+            return Err("invalid document cache directory".into());
+        }
+        let mut pending_blobs = BTreeMap::new();
+        for PreparedDocument { file: record, target, size, .. } in &prepared {
+            match fs::symlink_metadata(target) {
+                Ok(meta) if meta.is_file() && !is_redirected(&meta) => {}
+                Ok(_) => return Err("invalid document cache file".into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if record["unchanged"] == true {
+                        return Err("unchanged cache missing".into());
+                    }
+                    let hash = record["sha256"].as_str().ok_or("missing hash")?;
+                    pending_blobs.insert(hash.to_owned(), *size);
+                }
+                Err(error) => return Err(err(error)),
             }
         }
         if !pending_blobs.is_empty() {
@@ -1697,7 +2043,7 @@ impl KnowledgeService {
             let mut used_bytes = cache_usage(&cache)?;
             if used_bytes.saturating_add(required_bytes) > MAX_CACHE {
                 let current_blobs: HashSet<_> =
-                    prepared.iter().map(|(_, _, _, path, _)| path).collect();
+                    prepared.iter().map(|document| &document.target).collect();
                 let (_, reclaimed_bytes) = remove_unreferenced_blobs(
                     &self.db()?,
                     cache_entries(&cache)?
@@ -1717,38 +2063,17 @@ impl KnowledgeService {
         }
         let mut published = Vec::new();
         let result = (|| {
-            if !pending_blobs.is_empty() {
-                let publication = ScanStage(
-                    self.engine
-                        .data_dir()
-                        .join("document-staging")
-                        .join(Uuid::new_v4().to_string()),
-                );
-                fs::create_dir_all(&publication.0).map_err(err)?;
-                for (hash, size) in pending_blobs {
-                    let text = read_verified_cache(&stage.join(hash), size, hash)?;
-                    let complete = publication.0.join(hash);
-                    let mut out = fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&complete)
-                        .map_err(err)?;
-                    out.write_all(text.as_bytes())
-                        .and_then(|_| out.sync_all())
-                        .map_err(err)?;
-                    drop(out);
-                    let target = cache.join(hash);
-                    // 같은 데이터 볼륨에서 완성한 파일을 캐시 잠금 아래 게시한다.
-                    match fs::symlink_metadata(&target) {
-                        Ok(_) => {
-                            return Err("document cache target appeared during publication".into());
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        Err(error) => return Err(err(error)),
-                    }
-                    fs::rename(&complete, &target).map_err(err)?;
-                    published.push(target);
+            for hash in pending_blobs.keys() {
+                let complete = publication.0.join(hash);
+                let target = cache.join(hash);
+                // 같은 데이터 볼륨에서 완성한 파일을 캐시 잠금 아래 게시한다.
+                match fs::symlink_metadata(&target) {
+                    Ok(_) => return Err("document cache target appeared during publication".into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(err(error)),
                 }
+                fs::rename(&complete, &target).map_err(err)?;
+                published.push(target);
             }
             let mut c = self.db()?;
             let tx = c
@@ -1766,14 +2091,14 @@ impl KnowledgeService {
                     if checked != current {
                         return Err("scan_config_conflict".into());
                     }
-                    if prepared.iter().any(|(_, _, file, _, _)| {
-                        file["path"].as_str().is_some_and(|path| current.contains(&path.to_lowercase()))
+                    if prepared.iter().any(|document| {
+                        document.file["path"].as_str().is_some_and(|path| current.contains(&path.to_lowercase()))
                     }) {
                         return Err("reference scan included an official file".into());
                     }
                 }
             }
-            for (sid, source, f, target, size) in prepared {
+            for PreparedDocument { source_id: sid, source, file: f, target, size, cache_stamp: verified, owner, kind } in prepared {
                 let path = f["path"].as_str().unwrap();
                 let normalized = path.replace('\\', "/").to_lowercase();
                 let id: Option<String> = tx
@@ -1796,34 +2121,14 @@ impl KnowledgeService {
                     params![id,sid,normalized,f.to_string()],
                 ).map_err(err)?;
                 let hash = f["sha256"].as_str().unwrap();
-                let body = read_verified_cache(&target, size, hash)
-                    .map_err(|error| format!("{path}: {error}"))?;
-                let owner = if source["scope"] == "global" {
-                    let registry = self.engine.registry()?;
-                    let full = Path::new(source["root"].as_str().ok_or("source root missing")?)
-                        .join(relative_path(path)?);
-                    let projects = super::parser::match_projects(
-                        &full.to_string_lossy(),
-                        &body,
-                        registry["projects"].as_array().unwrap(),
-                    );
-                    if projects.len() == 1 {
-                        Some(projects[0].clone())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let kind = if super::publish_files::generated(&body) {
-                    "generatedPublication"
-                } else if path.ends_with(".json") {
-                    "structured"
-                } else if path.to_lowercase().contains("handover") {
-                    "handover"
-                } else {
-                    "document"
-                };
+                let still_verified = verified.is_some_and(|stamp| {
+                    fs::File::open(&target).ok().and_then(|file| {
+                        (file.metadata().ok()?.len() == size).then(|| cache_stamp(&file)).flatten()
+                    }).is_some_and(|current| current == stamp)
+                });
+                if !still_verified {
+                    read_verified_cache(&target, size, hash).map_err(|error| format!("{path}: {error}"))?;
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO document_versions VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?8)",
                     params![
@@ -1872,6 +2177,9 @@ impl KnowledgeService {
             if let Ok(db) = self.db() {
                 let _ = remove_unreferenced_blobs(&db, published);
             }
+        }
+        if let Some(timing) = timing {
+            timing.cache_write_ms = Some(write_started.elapsed().as_millis() as u64);
         }
         result
     }
@@ -1944,6 +2252,32 @@ impl KnowledgeService {
             .transpose()
             .map_err(err)?
             .unwrap_or(json!({"sourceId":id}));
+        if let Some(page) = value.get("referencePage").filter(|page| page.is_object()) {
+            if page["after"].is_string() {
+                state["referencePage"] = page.clone();
+                return Self::write_source_state(c, id, &state);
+            }
+            let pass_id = page["id"].as_str().ok_or("missing reference pass id")?;
+            if value["state"] == "online" {
+                let checked_at = value["checkedAt"].as_str().ok_or("scan timestamp missing")?;
+                c.execute(
+                    "UPDATE documents SET payload=json_set(payload,'$.lastSeenAt',?1)
+                     WHERE source_id=?2 AND json_extract(payload,'$.referencePageId')=?3",
+                    params![checked_at, id, pass_id],
+                ).map_err(err)?;
+            }
+            c.execute(
+                "UPDATE documents SET payload=json_remove(payload,'$.referencePageId')
+                 WHERE source_id=?1 AND json_extract(payload,'$.referencePageId') IS NOT NULL",
+                [id],
+            ).map_err(err)?;
+            if rehashed || state["lastReferenceAuditAt"].is_null() {
+                state["lastReferenceAuditAt"] = json!(now());
+            }
+        }
+        if (!references_only || value["referencePage"].is_object()) && state["referencePage"].is_object() {
+            state.as_object_mut().unwrap().remove("referencePage");
+        }
         if references_only {
             if state["referencesOnly"] != true {
                 state["lastCompleteSuccessAt"] = if state["state"] == "online" {
@@ -1982,6 +2316,10 @@ impl KnowledgeService {
         if rehashed && !references_only {
             state["lastHashAt"] = json!(now());
         }
+        Self::write_source_state(c, id, &state)
+    }
+
+    fn write_source_state(c: &Connection, id: &str, state: &Value) -> Result<()> {
         c.execute("INSERT INTO document_scan_state VALUES(?1,?2) ON CONFLICT(source_id) DO UPDATE SET payload=excluded.payload",params![id,state.to_string()]).map_err(err)?;
         Ok(())
     }

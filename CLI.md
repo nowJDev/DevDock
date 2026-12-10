@@ -74,6 +74,8 @@ devdock-cli progress history --input range.json
 
 `knowledge`의 `refresh_project_sources`에 `projectId`를 지정하면 해당 프로젝트를, `sourceIds`를 지정하면 해당 문서 소스만 확인합니다. 응답에는 소스별 상태와 문제, 공식 원문 확인에 사용한 `observationId`가 들어 있습니다. 이 ID를 같은 `projectId`의 `sync_project_progress`에 전달하면 이번 실행에서 확인한 공식 원문을 기준으로 반영 여부를 계산합니다.
 
+로컬 공용 인수인계 소스의 `largeReferencePaths`에는 4 MiB까지 읽을 정확한 상대 경로를 등록할 수 있습니다. 목록이 비어 있으면 공용 인수인계의 기본 파일별 규칙을 적용합니다.
+
 분석 요청 ID를 현재 Codex에 전달하고 문서 버전·해시·원문 구간을 확인한 결과를 lease token과 함께 제출합니다. 앱에서 검토 후보를 확인하고 선택한 변경을 반영합니다. 과거 가져오기는 기본 `history` 모드이고 현재 작업 변경은 별도의 `current` 모드를 요구한다.
 
 관리 중인 공식 개발 원문을 검토하려면 최신 버전 한 건으로 정형 분석을 실행합니다. `analysis preview`에 `sourceRefresh`가 있으면 변경 전후 집계와 작업별 원문 구간을 확인할 수 있습니다. 검토를 마친 뒤 `progress apply`의 `current` 모드에 미리보기의 `candidateIds`와 `sourceRefresh` 객체를 전달합니다. 객체의 `token`에는 미리보기 식별값을, `approvedDescriptionTaskIds`에는 `requiresApproval`인 작업 중 같은 작업으로 확인한 ID를 담습니다. 한 행이라도 판단이 보류되면 적용을 보류하세요. 적용하면 상태와 원문 연결이 한 배치로 저장되며 `progress undo`로 함께 취소할 수 있습니다.

@@ -33,6 +33,8 @@ pub struct DocumentSource {
     pub include: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub large_reference_paths: Vec<String>,
     #[serde(default)]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -134,6 +134,22 @@ impl KnowledgeService {
             ("global", None) => {}
             _ => return Err("invalid source scope".into()),
         }
+        if !s.large_reference_paths.is_empty() {
+            let mut unique = std::collections::HashSet::new();
+            if s.scope != "global" || s.location != "local"
+                || !s.roles.iter().any(|role| role == "handover")
+                || s.large_reference_paths.len() > 32
+                || s.large_reference_paths.iter().any(|path| {
+                    let normalized = path.replace('\\', "/");
+                    path.len() > 1024
+                        || super::scanner::relative_path(&normalized).is_err()
+                        || normalized.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+                        || !unique.insert(normalized.to_lowercase())
+                })
+            {
+                return Err("큰 참고 파일은 로컬 공용 인수인계 소스의 정확한 상대 경로로만 등록할 수 있습니다.".into());
+            }
+        }
         if !s.publish_targets.is_empty() {
             if s.scope != "project"
                 || s.location != "nas"

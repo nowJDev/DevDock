@@ -18,6 +18,68 @@ function deferred<T>(){
  return {promise,resolve};
 }
 
+it('shows cache publication wait only for the active reference request',async()=>{
+ const api=dashboardFixture();
+ const references=deferred<{sources:unknown[]}>();
+ const listeners=new Set<(payload:unknown)=>void>();
+ vi.mocked(api.subscribe).mockImplementation(async(name,listener)=>{
+  if(name==='reference-cache-wait')listeners.add(listener);
+  return ()=>{listeners.delete(listener);};
+ });
+ let requestId:string|undefined;
+ const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string,_args?:Record<string,unknown>,correlation?:string)=>{
+  if(command==='begin_project_refresh')return {sources:[],runId:'current'} as T;
+  if(command==='finish_project_refresh_references'){
+   requestId=correlation;
+   return references.promise as Promise<T>;
+  }
+  return {projects:[]} as T;
+ }});
+ render(<App api={api} knowledge={knowledge}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'지금 확인'}));
+ await waitFor(()=>expect(requestId).toEqual(expect.any(String)));
+ const stage=screen.getByText('참고 자료 확인').closest('li')!;
+ const notify=(id:string,sourceId:string,waiting:boolean)=>act(()=>{
+  for(const listener of listeners)listener({requestId:id,sourceId,waiting});
+ });
+ notify('previous','nas',true);
+ expect(within(stage).queryByText('참고 자료 저장 대기')).not.toBeInTheDocument();
+ notify(requestId!,'nas',true);
+ notify(requestId!,'local',true);
+ notify(requestId!,'nas',false);
+ expect(within(stage).getByText('참고 자료 저장 대기')).toBeVisible();
+ notify(requestId!,'local',false);
+ expect(within(stage).queryByText('참고 자료 저장 대기')).not.toBeInTheDocument();
+ await act(async()=>{references.resolve({sources:[]});});
+ await waitFor(()=>expect(within(stage).getByText('완료')).toBeVisible());
+ expect(listeners.size).toBe(0);
+});
+
+it('continues a bounded reference scan using only the pending source',async()=>{
+ const api=dashboardFixture();
+ const phases:Record<string,unknown>[]=[];
+ const reviewedProjectIds:unknown[]=[];
+ const [{id:projectId}]=(await api.snapshot()).projects;
+ const {api:knowledge}=knowledgeFixture({execute:async<T,>(command:string,args?:Record<string,unknown>)=>{
+  if(command==='begin_project_refresh')return {sources:[],runId:'current'} as T;
+  if(command==='finish_project_refresh_references'){
+   phases.push(args??{});
+   const pending=phases.length===1;
+   return {sources:[{sourceId:'handover',name:'공용 인수인계',projectIds:pending?[projectId]:[],state:'online',continuationPending:pending}]} as T;
+  }
+  if(command==='project_refresh_changes')reviewedProjectIds.push(args?.projectIds);
+  return {projects:[]} as T;
+ }});
+ render(<App api={api} knowledge={knowledge}/>);
+ fireEvent.click(await screen.findByRole('button',{name:'지금 확인'}));
+ const resume=await screen.findByRole('button',{name:'공용 인수인계 이어서 확인'});
+ await waitFor(()=>expect(resume).toBeEnabled());
+ fireEvent.click(resume);
+ await waitFor(()=>expect(phases).toEqual([{runId:'current'},{sourceIds:['handover']}]));
+ await waitFor(()=>expect(resume).not.toBeInTheDocument());
+ await waitFor(()=>expect(reviewedProjectIds).toEqual([[projectId],[projectId]]));
+});
+
 it('loads the dashboard once at startup and waits for a manual refresh',async()=>{
  vi.useFakeTimers();
  try{
